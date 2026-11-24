@@ -2349,13 +2349,13 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   const bool pageHasImagesNeedingDecode = pageHasImages && page->hasImagesNeedingDecode();
   const bool manualRefreshPending = forcedRefreshPending;
   forcedRefreshPending = false;
-  // Consecutive image pages shouldn't force a blocking ~850 ms HALF_REFRESH on
-  // every single turn — clean every 5 image pages (or on manual refresh), while
-  // still keeping pagesUntilFullRefresh = 1 for when reading returns to text.
+  // Always clean image pages with HALF_REFRESH so dark floor plans / photos
+  // never ghost onto the next image; overlap the HALF_REFRESH waveform with
+  // async grayscale plane rendering below so ~250-300 ms is hidden for free.
   const bool cleanImageBasePending =
-      manualRefreshPending || (pageHasImages ? (consecutiveImagePages >= 5) : (pagesUntilFullRefresh <= 1));
+      manualRefreshPending || pageHasImages || (pagesUntilFullRefresh <= 1);
   if (pageHasImages) {
-    consecutiveImagePages = cleanImageBasePending ? 1 : (consecutiveImagePages + 1);
+    consecutiveImagePages = 1;
   } else {
     consecutiveImagePages = 0;
   }
@@ -2373,7 +2373,7 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   // flash on every AA page.
   const bool combinedGrayscaleBase =
       tiledGrayscale && !pageHasImages && grayscale.base == HalDisplay::GrayscaleBase::Combined;
-  const bool overlapRefresh = tiledGrayscale && grayscale.asyncBase && (!pageHasImages || !cleanImageBasePending);
+  const bool overlapRefresh = tiledGrayscale && grayscale.asyncBase;
   auto renderGrayscalePass = [&]() {
     // A4 gray planes replace the full page, including its clipping highlights.
     if (BoardConfig::isEegoA4()) drawClippingHighlights(*page, fontId, orientedMarginTop, orientedMarginLeft);
@@ -2412,13 +2412,14 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     LOG_DBG("ERS", "UC8279 image page: absolute quality waveform");
     pagesUntilFullRefresh = 1;
   } else if (pageHasImages) {
-    // Image pages use one base refresh before the grayscale pass. When no full/half
-    // cleanup is due, run the base refresh asynchronously so the CPU builds the
-    // grayscale planes in parallel while the panel scans (~300 ms faster).
+    // Image pages use a clean HALF_REFRESH base to eliminate ghosting, fired
+    // asynchronously so the CPU renders grayscale planes in parallel while the
+    // panel cleans (~250-300 ms hidden for free).
+    const auto mode = cleanImageBasePending ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH;
     if (overlapRefresh) {
-      renderer.displayBufferAsync(HalDisplay::FAST_REFRESH);
+      renderer.displayBufferAsync(mode);
     } else {
-      renderer.displayBuffer(cleanImageBasePending ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
+      renderer.displayBuffer(mode);
     }
     pagesUntilFullRefresh = 1;
   } else if (combinedGrayscaleBase) {

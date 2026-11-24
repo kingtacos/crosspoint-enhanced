@@ -801,9 +801,10 @@ void Ssd1677Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t*
   refresh(bus, RefreshMode::Fast, turnOff);
 
   if (prev == nullptr) {
-    // CMD_WRITE_RAM_BW already holds this window; only sync RED so the next
-    // differential fast refresh compares against the freshly displayed frame.
+    // Sync BOTH BW and RED planes for this window after activation so the next
+    // full-panel differential refresh never sees stale BW bits outside the next window.
     setRamArea(bus, x, y, w, h);
+    writeWindowRam(CMD_WRITE_RAM_BW, fb);
     writeWindowRam(CMD_WRITE_RAM_RED, fb);
   }
   if (_pendingPowerOff) {
