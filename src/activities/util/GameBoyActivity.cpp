@@ -285,8 +285,11 @@ void GameBoyActivity::render(RenderLock&&) {
   constexpr int SCALE = 3;
   constexpr int OUT_W = GB_W * SCALE;  // 480
   constexpr int OUT_H = GB_H * SCALE;  // 432
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const int headerBottom = metrics.topPadding + metrics.headerHeight;
+  const int usableH = std::max(OUT_H, sh - headerBottom - metrics.buttonHintsHeight);
   const int x0 = std::max(0, (sw - OUT_W) / 2);
-  const int y0 = 64;
+  const int y0 = headerBottom + (usableH - OUT_H) / 2;
 
   if (!fullScreenPainted) {
     renderer.clearScreen();
@@ -296,13 +299,17 @@ void GameBoyActivity::render(RenderLock&&) {
       gb_get_rom_name(gb.get(), romTitle);
       if (romTitle[0] != '\0') snprintf(title, sizeof(title), "GB: %s", romTitle);
     }
-    GUI.drawHeader(renderer, Rect{0, 10, sw, 40}, title);
+    GUI.drawHeader(renderer, Rect{0, metrics.topPadding, sw, metrics.headerHeight}, title);
     renderer.drawRect(std::max(0, x0 - 1), y0 - 1, std::min(sw, OUT_W + 2), OUT_H + 2, true);
 
-    const int helpY = y0 + OUT_H + 22;
-    renderer.drawText(SMALL_FONT_ID, 20, helpY, "D-Pad: Left / Right / Side Up / Side Down", true);
-    renderer.drawText(SMALL_FONT_ID, 20, helpY + 24, "A: OK  |  B: Back  |  Start: Hold OK  |  Select: Hold Back", true);
-    renderer.drawText(SMALL_FONT_ID, 20, helpY + 48, "Power button: Save (.sav) & Exit", true);
+    const char* exitHint = "Power: Save & Exit";
+    const int ew = renderer.getTextWidth(SMALL_FONT_ID, exitHint);
+    const int exitY = std::min(y0 + OUT_H + 14, sh - metrics.buttonHintsHeight - 24);
+    renderer.drawText(SMALL_FONT_ID, std::max(0, (sw - ew) / 2), exitY, exitHint, true);
+
+    const auto labels = mappedInput.mapLabels("B / Sel", "A / Start", "<", ">");
+    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    GUI.drawSideButtonHints(renderer, "^", "v");
   } else {
     renderer.fillRect(x0, y0, OUT_W, OUT_H, false);
   }
