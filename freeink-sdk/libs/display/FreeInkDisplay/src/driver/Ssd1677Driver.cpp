@@ -767,10 +767,10 @@ void Ssd1677Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* p
   // BW/RED baseline instead of assuming BW survived the refresh unchanged.
   // (Async updates always come with a facade-owned prev, so this never runs
   // while a refresh is still in flight.)
-  // On FULL/HALF refreshes without blackPulseClean, both BW and RED were already
-  // written with `fb` right before activation — skip the redundant 96 KB rewrite.
-  if ((prev == nullptr || _cfg.blackPulseClean) && !async &&
-      (mode == RefreshMode::Fast || _cfg.blackPulseClean)) {
+  // Stock X4 syncs both controller RAM planes after activation. Do the same in
+  // single-buffer mode so the next differential update starts from a matched
+  // BW/RED baseline instead of assuming BW survived the refresh unchanged.
+  if ((prev == nullptr || _cfg.blackPulseClean) && !async) {
     setRamArea(bus, 0, 0, _w, _h);
     writeRam(bus, CMD_WRITE_RAM_BW, fb, _bufferSize);
     writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
