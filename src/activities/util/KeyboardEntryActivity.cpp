@@ -157,6 +157,10 @@ void KeyboardEntryActivity::onEnter() {
   lastRenderedTextHash = 0;
   lastRenderedCursorPos = 0;
   lastRenderedCursorMode = false;
+  bisectMode = !mappedInput.hasTouch() && inputType != InputType::Url;
+  bisectLayer = 0;
+  bisectResetRange();
+  bisectTextChanged = true;
   rightHeld = false;
   rightLongHandled = false;
   savedCursorPos = 0;
@@ -545,7 +549,232 @@ fui::Rect KeyboardEntryActivity::keyboardRect() const {
                    static_cast<int16_t>(hasTouch ? pageHeight - y : height)};
 }
 
+const char* KeyboardEntryActivity::bisectAlphabet() const {
+  if (bisectLayer == 1) return "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  if (bisectLayer == 2) return "0123456789.-_@/:";
+  return "abcdefghijklmnopqrstuvwxyz";
+}
+
+int KeyboardEntryActivity::bisectAlphabetLen() const {
+  return static_cast<int>(std::strlen(bisectAlphabet()));
+}
+
+void KeyboardEntryActivity::bisectResetRange() {
+  bisectLo = 0;
+  bisectHi = bisectAlphabetLen() - 1;
+  bisectHistLen = 0;
+}
+
+void KeyboardEntryActivity::bisectInsert(const char c) {
+  char buf[2] = {c, '\0'};
+  insertUtf8(buf);
+  bisectResetRange();
+  bisectTextChanged = true;
+  requestUpdate();
+}
+
+bool KeyboardEntryActivity::handleBisectLoop() {
+  if (!bisectMode) return false;
+
+  const char* alpha = bisectAlphabet();
+  const int count = bisectHi - bisectLo + 1;
+  const int mid = bisectLo + (count - 1) / 2;
+
+  auto pushHist = [&]() {
+    if (bisectHistLen < 8) {
+      bisectHistLo[bisectHistLen] = bisectLo;
+      bisectHistHi[bisectHistLen] = bisectHi;
+      ++bisectHistLen;
+    }
+  };
+
+  // Left: pick left half (or left char directly when <= 3 chars remain)
+  if (mappedInput.wasReleased(MappedInputManager::Button::Left)) {
+    if (count <= 3) {
+      bisectInsert(alpha[bisectLo]);
+    } else {
+      pushHist();
+      bisectHi = mid;
+      bisectTextChanged = false;
+      requestUpdate();
+    }
+    return true;
+  }
+
+  // Right: pick right half (or right char directly when <= 3 chars remain)
+  if (mappedInput.wasReleased(MappedInputManager::Button::Right)) {
+    if (count <= 3) {
+      bisectInsert(alpha[bisectHi]);
+    } else {
+      pushHist();
+      bisectLo = mid + 1;
+      bisectTextChanged = false;
+      requestUpdate();
+    }
+    return true;
+  }
+
+  // Up: cycle abc -> ABC -> 0-9
+  if (mappedInput.wasReleased(MappedInputManager::Button::Up)) {
+    bisectLayer = (bisectLayer + 1) % 3;
+    bisectResetRange();
+    bisectTextChanged = false;
+    requestUpdate();
+    return true;
+  }
+
+  // Down: Hold = toggle Classic QWERTY; short press = jump to Space or reset
+  if (mappedInput.wasPressed(MappedInputManager::Button::Down)) {
+    downHeld = true;
+    downLongHandled = false;
+  }
+  if (downHeld && !downLongHandled && mappedInput.isPressed(MappedInputManager::Button::Down) &&
+      mappedInput.getHeldTime() > LONG_PRESS_MS) {
+    downLongHandled = true;
+    bisectMode = false;
+    firstRenderDone = false;
+    requestUpdate();
+    return true;
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::Down)) {
+    downHeld = false;
+    downLongHandled = false;
+  }
+
+  // Confirm: short press = middle char (when count == 3) or Space; long press = Submit (OK)!
+  if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
+    confirmHeld = true;
+    confirmLongHandled = false;
+  }
+  if (confirmHeld && !confirmLongHandled && mappedInput.isPressed(MappedInputManager::Button::Confirm) &&
+      mappedInput.getHeldTime() > LONG_PRESS_MS) {
+    confirmLongHandled = true;
+    onComplete(text);
+    return true;
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    if (confirmHeld && !confirmLongHandled) {
+      if (count == 3) {
+        bisectInsert(alpha[bisectLo + 1]);
+      } else if (!text.empty()) {
+        bisectInsert(' ');
+      }
+    }
+    confirmHeld = false;
+    confirmLongHandled = false;
+  }
+
+  // Back: undo 1 split if mid-bisect; otherwise Backspace (or Cancel if empty); Hold Back = Cancel.
+  if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+    backHeld = true;
+    backLongHandled = false;
+  }
+  if (backHeld && !backLongHandled && mappedInput.isPressed(MappedInputManager::Button::Back) &&
+      mappedInput.getHeldTime() > LONG_PRESS_MS) {
+    backLongHandled = true;
+    onCancel();
+    return true;
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    if (backHeld && !backLongHandled) {
+      if (bisectHistLen > 0) {
+        --bisectHistLen;
+        bisectLo = bisectHistLo[bisectHistLen];
+        bisectHi = bisectHistHi[bisectHistLen];
+        bisectTextChanged = false;
+        requestUpdate();
+      } else if (backspaceUtf8()) {
+        bisectTextChanged = true;
+        requestUpdate();
+      } else {
+        onCancel();
+      }
+    }
+    backHeld = false;
+    backLongHandled = false;
+  }
+
+  return true;
+}
+
+void KeyboardEntryActivity::renderBisectKeyboard(const fui::Rect& keysRect) {
+  const char* alpha = bisectAlphabet();
+  const int count = bisectHi - bisectLo + 1;
+  const int mid = bisectLo + (count - 1) / 2;
+
+  const int pad = 12;
+  const int gap = 10;
+  const int rx = keysRect.x + pad;
+  const int rw = keysRect.width - 2 * pad;
+  const int barY = keysRect.y + 18;
+  const int barH = std::max(90, keysRect.height - 62);
+
+  auto formatSpaced = [&](int lo, int hi) {
+    std::string s;
+    for (int i = lo; i <= hi; ++i) {
+      if (!s.empty()) s.push_back(' ');
+      s.push_back(alpha[i]);
+    }
+    return s;
+  };
+
+  auto drawCard = [&](int x, int y, int w, int h, const char* hint, const std::string& chars, bool filled) {
+    if (filled) {
+      renderer.fillRoundedRect(x, y, w, h, 10, Color::Black);
+    } else {
+      renderer.fillRoundedRect(x, y, w, h, 10, Color::White);
+      renderer.drawRect(x, y, w, h, true);
+      renderer.drawRect(x + 1, y + 1, w - 2, h - 2, true);
+    }
+    const bool fg = !filled;
+    const int hw = renderer.getTextWidth(SMALL_FONT_ID, hint);
+    renderer.drawText(SMALL_FONT_ID, x + std::max(6, (w - hw) / 2), y + 10, hint, fg);
+
+    // Wrap into 2 lines if wider than card (e.g. initial 13-letter half).
+    const int maxW = w - 16;
+    const int fullW = renderer.getTextWidth(UI_12_FONT_ID, chars.c_str(), EpdFontFamily::BOLD);
+    const int lh = renderer.getLineHeight(UI_12_FONT_ID);
+    if (fullW <= maxW || chars.size() <= 3) {
+      const int tx = x + std::max(6, (w - fullW) / 2);
+      const int ty = y + (h - lh) / 2 + 10;
+      renderer.drawText(UI_12_FONT_ID, tx, ty, chars.c_str(), fg, EpdFontFamily::BOLD);
+    } else {
+      // Split at space nearest midpoint
+      size_t split = chars.size() / 2;
+      size_t sp = chars.rfind(' ', split);
+      if (sp == std::string::npos) sp = chars.find(' ', split);
+      std::string l1 = (sp != std::string::npos) ? chars.substr(0, sp) : chars;
+      std::string l2 = (sp != std::string::npos && sp + 1 < chars.size()) ? chars.substr(sp + 1) : "";
+      const int w1 = renderer.getTextWidth(UI_12_FONT_ID, l1.c_str(), EpdFontFamily::BOLD);
+      const int w2 = renderer.getTextWidth(UI_12_FONT_ID, l2.c_str(), EpdFontFamily::BOLD);
+      const int ty = y + (h - lh * 2 - 6) / 2 + 10;
+      renderer.drawText(UI_12_FONT_ID, x + std::max(6, (w - w1) / 2), ty, l1.c_str(), fg, EpdFontFamily::BOLD);
+      renderer.drawText(UI_12_FONT_ID, x + std::max(6, (w - w2) / 2), ty + lh + 6, l2.c_str(), fg, EpdFontFamily::BOLD);
+    }
+  };
+
+  if (count == 3) {
+    const int cardW = (rw - 2 * gap) / 3;
+    drawCard(rx, barY, cardW, barH, "< LEFT", std::string(1, alpha[bisectLo]), true);
+    drawCard(rx + cardW + gap, barY, cardW, barH, "OK", std::string(1, alpha[bisectLo + 1]), true);
+    drawCard(rx + 2 * (cardW + gap), barY, cardW, barH, "RIGHT >", std::string(1, alpha[bisectHi]), true);
+  } else {
+    const int halfW = (rw - gap) / 2;
+    const bool finalPair = (count == 2);
+    drawCard(rx, barY, halfW, barH, "< LEFT", formatSpaced(bisectLo, mid), finalPair);
+    drawCard(rx + halfW + gap, barY, halfW, barH, "RIGHT >", formatSpaced(mid + 1, bisectHi), finalPair);
+  }
+
+  const char* tip = (count == 3)
+                        ? "Pick letter   |   Back: Undo"
+                        : (text.empty() ? "Left/Right to narrow   |   Up: abc/ABC/0-9   |   Hold Down: QWERTY"
+                                        : "OK: Space   |   Hold OK: Submit   |   Hold Down: QWERTY");
+  const int tipW = renderer.getTextWidth(SMALL_FONT_ID, tip);
+  renderer.drawText(SMALL_FONT_ID, rx + std::max(0, (rw - tipW) / 2), barY + barH + 14, tip, true);
+}
+
 void KeyboardEntryActivity::loop() {
+  if (handleBisectLoop()) return;
   int tx = 0;
   int ty = 0;
 
@@ -1002,6 +1231,23 @@ void KeyboardEntryActivity::render(RenderLock&&) {
         drawTip(tr(STR_KB_HINT_CLEAR_TEXT), y);
       }
     }
+  }
+
+  if (bisectMode) {
+    renderBisectKeyboard(keysRect);
+    const char* backLbl = (bisectHistLen > 0) ? "Undo" : (text.empty() ? tr(STR_BACK) : "Del");
+    const char* okLbl = (bisectHi - bisectLo + 1 == 3) ? "Mid/OK" : "Spc/Hold:OK";
+    const auto labels = mappedInput.mapLabels(backLbl, okLbl, tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT));
+    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    if (firstRenderDone && !bisectTextChanged) {
+      renderer.displayWindow(0, keysRect.y, renderer.getScreenWidth(),
+                             std::max(0, renderer.getScreenHeight() - keysRect.y));
+    } else {
+      renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+    }
+    firstRenderDone = true;
+    bisectTextChanged = false;
+    return;
   }
 
   // The FreeInkUI keyboard draws the keys and registers their hit rects into

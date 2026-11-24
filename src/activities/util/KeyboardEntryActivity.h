@@ -110,6 +110,24 @@ class KeyboardEntryActivity : public Activity {
   size_t lastRenderedCursorPos = 0;
   bool lastRenderedCursorMode = false;
 
+  // Alphabetical Binary-Search Keyboard (default on non-touch X4 for text search):
+  // Repeatedly splits the alphabet Left | Right until 1-3 chars remain, then inserts.
+  bool bisectMode = false;
+  uint8_t bisectLayer = 0;  // 0 = abc, 1 = ABC, 2 = 0-9 . - _
+  int bisectLo = 0;
+  int bisectHi = 25;
+  int bisectHistLo[8] = {};
+  int bisectHistHi[8] = {};
+  uint8_t bisectHistLen = 0;
+  bool bisectTextChanged = true;
+
+  const char* bisectAlphabet() const;
+  int bisectAlphabetLen() const;
+  void bisectResetRange();
+  void bisectInsert(char c);
+  bool handleBisectLoop();
+  void renderBisectKeyboard(const freeink::ui::Rect& keysRect);
+
   void onComplete(std::string text);
   void onCancel();
   bool cursorPositionFromPoint(int x, int y, size_t& position) const;
