@@ -751,12 +751,10 @@ void Ssd1677Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* p
   // Stock X4 syncs both controller RAM planes after activation. Do the same in
   // single-buffer mode so the next differential update starts from a matched
   // BW/RED baseline instead of assuming BW survived the refresh unchanged.
-  // (Async updates always come with a facade-owned prev, so this never runs
-  // while a refresh is still in flight.)
-  // Stock X4 syncs both controller RAM planes after activation. Do the same in
-  // single-buffer mode so the next differential update starts from a matched
-  // BW/RED baseline instead of assuming BW survived the refresh unchanged.
-  if ((prev == nullptr || _cfg.blackPulseClean) && !async) {
+  // On FULL/HALF refreshes without blackPulseClean, both BW and RED were already
+  // written with `fb` right before activation — skip the redundant 96 KB rewrite.
+  if ((prev == nullptr || _cfg.blackPulseClean) && !async &&
+      (mode == RefreshMode::Fast || _cfg.blackPulseClean)) {
     setRamArea(bus, 0, 0, _w, _h);
     writeRam(bus, CMD_WRITE_RAM_BW, fb, _bufferSize);
     writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
@@ -937,7 +935,7 @@ void Ssd1677Driver::setCustomLut(EpdBus& bus, bool enabled, const unsigned char*
 
   // First 105 bytes: VS + TP/RP + frame rate — send in one SPI burst with a
   // proper CS toggle between CMD_WRITE_LUT and the data payload (matching writeRam).
-  uint8_t lutBuf[105];
+  alignas(32) uint8_t lutBuf[105];
   for (uint16_t i = 0; i < 105; i++) {
     lutBuf[i] = pgm_read_byte(&data[i]);
   }
