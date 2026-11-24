@@ -6,27 +6,42 @@ and chapter pagination on the ESP32-C3.
 
 Import("env")
 
-HOT_SEGMENTS = (
+HOT_O2_SEGMENTS = (
     "/GfxRenderer/",
     "/EpdFont/",
     "/Epub/",
-    "/JPEGDEC/",
-    "/PNGdec/",
     "/AnimatedGIF/",
     "/JpegToBmpConverter/",
     "/PngToBmpConverter/",
     "/BmpToBmpConverter/",
     "/GifToBmpConverter/",
+    "/uzlib/",
+    "/InflateReader/",
+    "/ZipFile/",
+    "/SdFat/",
+    "/FreeInkUI/",
+    "/FreeInkDisplay/",
+    "/expat/",
+    "/MiniBidi/",
+)
+
+HOT_O3_SEGMENTS = (
+    "/miniz/",
+    "/JPEGDEC/",
+    "/PNGdec/",
 )
 
 
 def boost_hot_paths(env, node):
     path = node.get_abspath().replace("\\", "/")
-    if any(seg in path for seg in HOT_SEGMENTS):
-        flags = list(env.get("CCFLAGS", []))
-        flags = [f for f in flags if f != "-Os"]
-        if "-O2" not in flags:
-            flags.append("-O2")
+    target_opt = None
+    if any(seg in path for seg in HOT_O3_SEGMENTS):
+        target_opt = "-O3"
+    elif any(seg in path for seg in HOT_O2_SEGMENTS):
+        target_opt = "-O2"
+    if target_opt:
+        flags = [f for f in env.get("CCFLAGS", []) if f not in ("-Os", "-O2", "-O3")]
+        flags.append(target_opt)
         return env.Object(node, CCFLAGS=flags)
     return node
 

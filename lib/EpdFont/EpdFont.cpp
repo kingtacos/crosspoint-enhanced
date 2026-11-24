@@ -217,6 +217,10 @@ const EpdGlyph* EpdFont::getGlyph(const uint32_t cp) const {
 
   if (count > 0) {
     const EpdUnicodeInterval* intervals = data->intervals;
+    // O(1) fast-path for ASCII / primary block (intervals[0] hits ~99% of English text).
+    if (cp >= intervals[0].first && cp <= intervals[0].last) {
+      return &data->glyph[intervals[0].offset + (cp - intervals[0].first)];
+    }
     const auto* end = intervals + count;
 
     // upper_bound: range lookup. Finds the first interval with first > cp, so the
@@ -252,6 +256,7 @@ bool EpdFont::hasCodepoint(const uint32_t cp) const {
   const int count = data->intervalCount;
   if (count > 0) {
     const EpdUnicodeInterval* intervals = data->intervals;
+    if (cp >= intervals[0].first && cp <= intervals[0].last) return true;
     const auto* end = intervals + count;
     const auto it = std::upper_bound(
         intervals, end, cp, [](uint32_t value, const EpdUnicodeInterval& interval) { return value < interval.first; });

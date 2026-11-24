@@ -86,28 +86,25 @@ bool ZipFile::loadAllFileStatSlims() {
 
   file.seek(zipDetails.centralDirOffset);
 
-  uint32_t sig;
+  uint8_t hdr[46];
   char itemName[256];
   fileStatSlimCache.clear();
   fileStatSlimCache.reserve(zipDetails.totalEntries);
 
-  while (file.available()) {
-    file.read(&sig, 4);
+  while (file.read(hdr, sizeof(hdr)) == static_cast<int>(sizeof(hdr))) {
+    uint32_t sig;
+    memcpy(&sig, hdr, 4);
     if (sig != 0x02014b50) break;  // End of list
 
     FileStatSlim fileStat = {};
-
-    file.seekCur(6);
-    file.read(&fileStat.method, 2);
-    file.seekCur(8);
-    file.read(&fileStat.compressedSize, 4);
-    file.read(&fileStat.uncompressedSize, 4);
+    memcpy(&fileStat.method, hdr + 10, 2);
+    memcpy(&fileStat.compressedSize, hdr + 20, 4);
+    memcpy(&fileStat.uncompressedSize, hdr + 24, 4);
     uint16_t nameLen, m, k;
-    file.read(&nameLen, 2);
-    file.read(&m, 2);
-    file.read(&k, 2);
-    file.seekCur(8);
-    file.read(&fileStat.localHeaderOffset, 4);
+    memcpy(&nameLen, hdr + 28, 2);
+    memcpy(&m, hdr + 30, 2);
+    memcpy(&k, hdr + 32, 2);
+    memcpy(&fileStat.localHeaderOffset, hdr + 42, 4);
 
     if (nameLen < sizeof(itemName)) {
       file.read(itemName, nameLen);
@@ -119,7 +116,7 @@ bool ZipFile::loadAllFileStatSlims() {
     }
 
     // Skip the rest of this entry (extra field + comment)
-    file.seekCur(m + k);
+    if (m + k > 0) file.seekCur(m + k);
   }
 
   // Set cursor to start of central directory for sequential access
@@ -337,27 +334,20 @@ int ZipFile::fillUncompressedSizes(std::deque<SizeTarget>& targets, std::deque<u
 
   int matched = 0;
   const int targetCount = static_cast<int>(targets.size());
-  uint32_t sig;
+  uint8_t hdr[46];
   char itemName[256];
 
-  while (file.available()) {
-    file.read(&sig, 4);
+  while (file.read(hdr, sizeof(hdr)) == static_cast<int>(sizeof(hdr))) {
+    uint32_t sig;
+    memcpy(&sig, hdr, 4);
     if (sig != 0x02014b50) break;
 
-    file.seekCur(6);
-    uint16_t method;
-    file.read(&method, 2);
-    file.seekCur(8);
-    uint32_t compressedSize, uncompressedSize;
-    file.read(&compressedSize, 4);
-    file.read(&uncompressedSize, 4);
+    uint32_t uncompressedSize;
+    memcpy(&uncompressedSize, hdr + 24, 4);
     uint16_t nameLen, m, k;
-    file.read(&nameLen, 2);
-    file.read(&m, 2);
-    file.read(&k, 2);
-    file.seekCur(8);
-    uint32_t localHeaderOffset;
-    file.read(&localHeaderOffset, 4);
+    memcpy(&nameLen, hdr + 28, 2);
+    memcpy(&m, hdr + 30, 2);
+    memcpy(&k, hdr + 32, 2);
 
     if (nameLen < 256) {
       file.read(itemName, nameLen);

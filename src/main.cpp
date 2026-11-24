@@ -1171,8 +1171,9 @@ void loop() {
         if (gpio.rawInputActive()) break;
       }
     } else {
-      // Short delay to prevent tight loop while still being responsive
-      delay(10);
+      // Short active poll interval (4 ms vs 10 ms) cuts 2-sample button debounce lag ~60%
+      // while idle reading still drops into the 50 ms power-saving sleep above.
+      delay(4);
     }
   }
 }

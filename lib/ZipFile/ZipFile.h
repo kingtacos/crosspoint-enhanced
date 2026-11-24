@@ -110,25 +110,23 @@ class ZipFile {
 
     file.seek(zipDetails.centralDirOffset);
 
-    uint32_t sig;
+    uint8_t hdr[46];
     char itemName[256];
 
-    while (file.available()) {
-      file.read(&sig, 4);
+    while (file.read(hdr, sizeof(hdr)) == static_cast<int>(sizeof(hdr))) {
+      uint32_t sig;
+      memcpy(&sig, hdr, 4);
       if (sig != 0x02014b50) {
         break;
       }
 
-      file.seekCur(12);
       uint32_t crc32, compressedSize;
-      file.read(&crc32, 4);
-      file.read(&compressedSize, 4);
-      file.seekCur(4);
+      memcpy(&crc32, hdr + 16, 4);
+      memcpy(&compressedSize, hdr + 20, 4);
       uint16_t nameLen, m, k;
-      file.read(&nameLen, 2);
-      file.read(&m, 2);
-      file.read(&k, 2);
-      file.seekCur(12);
+      memcpy(&nameLen, hdr + 28, 2);
+      memcpy(&m, hdr + 30, 2);
+      memcpy(&k, hdr + 32, 2);
 
       if (nameLen < sizeof(itemName)) {
         file.read(itemName, nameLen);
@@ -138,7 +136,7 @@ class ZipFile {
         file.seekCur(nameLen);
       }
 
-      file.seekCur(m + k);
+      if (m + k > 0) file.seekCur(m + k);
     }
 
     if (!wasOpen) {
