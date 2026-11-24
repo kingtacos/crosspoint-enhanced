@@ -275,18 +275,45 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
     return FILE_ERROR;
   }
 
+  // Buffer small 512-2048 B socket chunks into contiguous 8 KB multi-sector SD
+  // writes (SdFat CMD25 is significantly faster than frequent small writes).
+  static constexpr size_t SD_WRITE_BUF_SIZE = 8192;
+  std::vector<uint8_t> writeBuf;
+  writeBuf.reserve(SD_WRITE_BUF_SIZE);
+
+  auto flushWriteBuf = [&file, &writeBuf]() -> bool {
+    if (writeBuf.empty()) return true;
+    const bool ok = file.write(writeBuf.data(), writeBuf.size()) == writeBuf.size();
+    writeBuf.clear();
+    return ok;
+  };
+
   freeink::FetchSink sink;
-  sink.write = [&file](const uint8_t* data, size_t len) { return file.write(data, len) == len; };
+  sink.write = [&file, &writeBuf, &flushWriteBuf](const uint8_t* data, size_t len) {
+    if (len >= SD_WRITE_BUF_SIZE) {
+      if (!flushWriteBuf()) return false;
+      return file.write(data, len) == len;
+    }
+    if (writeBuf.size() + len > SD_WRITE_BUF_SIZE) {
+      if (!flushWriteBuf()) return false;
+    }
+    writeBuf.insert(writeBuf.end(), data, data + len);
+    return true;
+  };
   // Reopening for write truncates: the server restarted the body from byte 0.
-  sink.rewind = [&file, &partPath] {
+  sink.rewind = [&file, &partPath, &writeBuf] {
+    writeBuf.clear();
     file.close();
     return Storage.openFileForWrite("HTTP", partPath.c_str(), file);
   };
   sink.progress = progress;
 
   size_t downloaded = 0;
-  const DownloadError result =
+  DownloadError result =
       runGetSecure(url, username, password, headers, sink, cancelFlag, &downloaded, downgradeRedirectsToHttp);
+  if (result == OK && !flushWriteBuf()) {
+    result = FILE_ERROR;
+  }
   // Close before any remove() on the same path; DESTRUCTOR_CLOSES_FILE would
   // otherwise close only after the remove. A failed rewind leaves no open handle.
   if (file.isOpen()) file.close();

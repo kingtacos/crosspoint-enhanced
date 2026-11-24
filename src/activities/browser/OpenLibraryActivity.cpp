@@ -28,35 +28,36 @@ namespace fui = freeink::ui;
 
 namespace {
 
-constexpr char SLUM_STATUS_URL[] = "https://open-slum.org/status.json";
-
-const HttpDownloader::Header BROWSER_UA{"User-Agent",
-                                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"};
+constexpr char SLUM_STATUS_URL[] = "http://open-slum.org/status.json";
+constexpr char CACHE_DIR[] = "/.crosspoint/cache";
+constexpr char MIRRORS_CACHE_PATH[] = "/.crosspoint/cache/libgen_mirrors.txt";
+constexpr char LAST_LIST_CACHE_PATH[] = "/.crosspoint/cache/ol_last_list.txt";
 
 struct ShelfDef {
   const char* title;
   const char* url;
 };
 
+// Plain HTTP skips the ~2s ESP32-C3 wolfSSL TLS 1.3 handshake on public read-only
+// catalog endpoints, and minimal `fields` keeps search.json payloads ~1.2 KB (30x smaller).
 constexpr ShelfDef SHELVES[] = {
-    {"Trending today", "https://openlibrary.org/trending/daily.json?limit=15"},
-    {"Trending this week", "https://openlibrary.org/trending/weekly.json?limit=15"},
+    {"Trending today", "http://openlibrary.org/trending/daily.json?limit=15"},
+    {"Trending this week", "http://openlibrary.org/trending/weekly.json?limit=15"},
     {"Fiction",
-     "https://openlibrary.org/search.json?subject=fiction&sort=readinglog&limit=15"
-     "&fields=key,title,author_name,first_publish_year,isbn"},
+     "http://openlibrary.org/search.json?subject=fiction&sort=readinglog&limit=15"
+     "&fields=title,author_name,first_publish_year"},
     {"Sci-Fi & Fantasy",
-     "https://openlibrary.org/search.json?subject=science_fiction&sort=readinglog&limit=15"
-     "&fields=key,title,author_name,first_publish_year,isbn"},
+     "http://openlibrary.org/search.json?subject=science_fiction&sort=readinglog&limit=15"
+     "&fields=title,author_name,first_publish_year"},
     {"Non-fiction",
-     "https://openlibrary.org/search.json?subject=nonfiction&sort=readinglog&limit=15"
-     "&fields=key,title,author_name,first_publish_year,isbn"},
+     "http://openlibrary.org/search.json?subject=nonfiction&sort=readinglog&limit=15"
+     "&fields=title,author_name,first_publish_year"},
     {"History",
-     "https://openlibrary.org/search.json?subject=history&sort=readinglog&limit=15"
-     "&fields=key,title,author_name,first_publish_year,isbn"},
+     "http://openlibrary.org/search.json?subject=history&sort=readinglog&limit=15"
+     "&fields=title,author_name,first_publish_year"},
     {"Mystery & Thriller",
-     "https://openlibrary.org/search.json?subject=mystery&sort=readinglog&limit=15"
-     "&fields=key,title,author_name,first_publish_year,isbn"},
+     "http://openlibrary.org/search.json?subject=mystery&sort=readinglog&limit=15"
+     "&fields=title,author_name,first_publish_year"},
 };
 
 std::string urlEncode(const std::string& input) {
@@ -81,6 +82,19 @@ std::string toLowerAscii(const std::string& s) {
   std::string out;
   out.reserve(s.size());
   for (unsigned char c : s) out.push_back(static_cast<char>(std::tolower(c)));
+  return out;
+}
+
+std::string sanitizeField(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (char c : s) {
+    if (c == '\t' || c == '\r' || c == '\n') {
+      out.push_back(' ');
+    } else {
+      out.push_back(c);
+    }
+  }
   return out;
 }
 
@@ -156,6 +170,11 @@ bool isHex32(const char* p, size_t len) {
   return true;
 }
 
+void ensureCacheDir() {
+  if (!Storage.exists("/.crosspoint")) Storage.mkdir("/.crosspoint");
+  if (!Storage.exists(CACHE_DIR)) Storage.mkdir(CACHE_DIR);
+}
+
 // ---- Streaming Open Library JSON parser -------------------------------------
 
 struct OlParseCtx {
@@ -165,13 +184,12 @@ struct OlParseCtx {
   int itemsArrayDepth = -1;
   bool inBookObj = false;
   int authorArrayDepth = -1;
-  int isbnArrayDepth = -1;
+  bool done = false;
   std::string currentKey;
   OpenLibraryActivity::Book cur;
 
   static void onKey(void* v, const char* key, size_t len) {
-    auto* c = static_cast<OlParseCtx*>(v);
-    c->currentKey.assign(key, len);
+    static_cast<OlParseCtx*>(v)->currentKey.assign(key, len);
   }
   static void onObjectStart(void* v) {
     auto* c = static_cast<OlParseCtx*>(v);
@@ -191,6 +209,7 @@ struct OlParseCtx {
           c->cur.subtitle += c->cur.year;
         }
         c->out->push_back(std::move(c->cur));
+        if (c->out->size() >= c->maxBooks) c->done = true;
       }
       c->inBookObj = false;
     }
@@ -201,19 +220,17 @@ struct OlParseCtx {
     ++c->depth;
     if (c->depth == 2 && (c->currentKey == "docs" || c->currentKey == "works")) {
       c->itemsArrayDepth = c->depth;
-    } else if (c->inBookObj && c->depth == c->itemsArrayDepth + 2) {
-      if (c->currentKey == "author_name") {
-        c->authorArrayDepth = c->depth;
-      } else if (c->currentKey == "isbn") {
-        c->isbnArrayDepth = c->depth;
-      }
+    } else if (c->inBookObj && c->depth == c->itemsArrayDepth + 2 && c->currentKey == "author_name") {
+      c->authorArrayDepth = c->depth;
     }
   }
   static void onArrayEnd(void* v) {
     auto* c = static_cast<OlParseCtx*>(v);
-    if (c->depth == c->itemsArrayDepth) c->itemsArrayDepth = -1;
+    if (c->depth == c->itemsArrayDepth) {
+      c->itemsArrayDepth = -1;
+      c->done = true;
+    }
     if (c->depth == c->authorArrayDepth) c->authorArrayDepth = -1;
-    if (c->depth == c->isbnArrayDepth) c->isbnArrayDepth = -1;
     --c->depth;
   }
   static void onString(void* v, const char* val, size_t len) {
@@ -223,22 +240,6 @@ struct OlParseCtx {
       c->cur.title.assign(val, std::min<size_t>(len, 140));
     } else if (c->depth == c->authorArrayDepth && c->cur.author.empty()) {
       c->cur.author.assign(val, std::min<size_t>(len, 80));
-    } else if (c->depth == c->isbnArrayDepth) {
-      std::string clean;
-      for (size_t i = 0; i < len; ++i) {
-        unsigned char ch = static_cast<unsigned char>(val[i]);
-        if (std::isdigit(ch) || ch == 'X' || ch == 'x') clean.push_back(static_cast<char>(std::toupper(ch)));
-      }
-      if (clean.size() == 13) {
-        if (c->cur.isbn1.size() != 13) {
-          c->cur.isbn2 = c->cur.isbn1;
-          c->cur.isbn1 = std::move(clean);
-        } else if (c->cur.isbn2.empty() && clean != c->cur.isbn1) {
-          c->cur.isbn2 = std::move(clean);
-        }
-      } else if (clean.size() == 10 && c->cur.isbn1.empty()) {
-        c->cur.isbn1 = std::move(clean);
-      }
     }
   }
   static void onNumber(void* v, const char* val, size_t len) {
@@ -267,6 +268,7 @@ struct SlumParseCtx {
   bool inLibgenSite = false;
   bool inDomainObj = false;
   bool inLastCheck = false;
+  bool finishedLibgen = false;
   std::string currentKey;
 
   std::string domUrl;
@@ -303,6 +305,7 @@ struct SlumParseCtx {
       }
       c->inDomainObj = false;
     } else if (c->sitesArrayDepth > 0 && c->depth == c->sitesArrayDepth + 1) {
+      if (c->inLibgenSite) c->finishedLibgen = true;
       c->inLibgenSite = false;
     }
     --c->depth;
@@ -327,8 +330,10 @@ struct SlumParseCtx {
     if (c->sitesArrayDepth > 0 && c->depth == c->sitesArrayDepth + 1 && c->currentKey == "id") {
       if (len == 6 && std::memcmp(val, "libgen", 6) == 0) c->inLibgenSite = true;
     } else if (c->inDomainObj && !c->inLastCheck) {
-      if (c->currentKey == "url") c->domUrl.assign(val, len);
-      else if (c->currentKey == "status") c->domStatus.assign(val, len);
+      if (c->currentKey == "url")
+        c->domUrl.assign(val, len);
+      else if (c->currentKey == "status")
+        c->domStatus.assign(val, len);
     } else if (c->inLastCheck && c->currentKey == "protection_type") {
       if (len > 0) c->hasProtection = true;
     }
@@ -350,17 +355,18 @@ struct LibgenRowMatch {
   int bestScore = -10000;
   std::vector<std::string> titleWords;
   std::string authorSurname;
-  bool exactIsbn = false;
+
+  // True when we have a high-confidence English EPUB match (English + author +
+  // most title words) so we can abort the remaining ~80 KB of HTML immediately.
+  bool hasStrongMatch() const { return !bestMd5.empty() && bestScore >= 95; }
 
   void evaluateRow(const std::string& rowHtml) {
-    // Must contain ads.php?md5=<32-hex>
     const size_t adsPos = rowHtml.find("ads.php?md5=");
     if (adsPos == std::string::npos || !isHex32(rowHtml.c_str() + adsPos + 12, rowHtml.size() - (adsPos + 12))) {
       return;
     }
     const std::string md5 = toLowerAscii(rowHtml.substr(adsPos + 12, 32));
 
-    // Extract <td> cells (columns: 0=title, 1=author, 2=pub, 3=year, 4=lang, 5=pages, 6=size, 7=ext)
     std::vector<std::string> cols;
     cols.reserve(9);
     size_t pos = 0;
@@ -376,8 +382,7 @@ struct LibgenRowMatch {
     }
     if (cols.size() < 8) return;
 
-    const std::string ext = toLowerAscii(cols[7]);
-    if (ext != "epub") return;
+    if (toLowerAscii(cols[7]) != "epub") return;
 
     int score = 0;
     const std::string lang = toLowerAscii(cols[4]);
@@ -405,11 +410,9 @@ struct LibgenRowMatch {
       score += 30;
     }
 
-    if (!exactIsbn) {
-      if (!titleWords.empty() && titleHits == 0) return;
-      if (!authorSurname.empty() && !authorHit && titleHits < static_cast<int>((titleWords.size() * 6 + 9) / 10)) {
-        return;
-      }
+    if (!titleWords.empty() && titleHits == 0) return;
+    if (!authorSurname.empty() && !authorHit && titleHits < static_cast<int>((titleWords.size() * 6 + 9) / 10)) {
+      return;
     }
 
     if (score > bestScore) {
@@ -423,8 +426,8 @@ struct LibgenRowMatch {
 
 void OpenLibraryActivity::onEnter() {
   CatalogActivity::onEnter();
-  // Show the shelf menu immediately (0 ms) and connect to saved Wi-Fi silently
-  // in the background so Wi-Fi is ready by the time you pick a shelf or search.
+  // Kick off saved Wi-Fi in the background and show the shelves menu immediately
+  // (0 ms perceived wait while browsing shelves or typing a search query).
   startSavedWifiAsync();
   showHomeMenu();
 }
@@ -434,7 +437,13 @@ void OpenLibraryActivity::onExit() {
   CatalogActivity::onExit();
 }
 
-void OpenLibraryActivity::startBrowse() { showHomeMenu(); }
+void OpenLibraryActivity::startBrowse() {
+  if (view == View::BOOKS && !currentUrl.empty()) {
+    fetchOpenLibraryList(currentTitle, currentUrl);
+  } else {
+    showHomeMenu();
+  }
+}
 
 void OpenLibraryActivity::retryBrowse() {
   if (view == View::BOOKS && !currentUrl.empty()) {
@@ -547,6 +556,107 @@ bool OpenLibraryActivity::verifyAndRegisterEpub(const std::string& filename) {
   return true;
 }
 
+bool OpenLibraryActivity::loadCachedMirrors() {
+  HalFile f;
+  if (!Storage.openFileForRead("OLIB", MIRRORS_CACHE_PATH, f)) return false;
+  std::string content;
+  char buf[256];
+  int n;
+  while ((n = f.read(buf, sizeof(buf))) > 0 && content.size() < 1024) {
+    content.append(buf, static_cast<size_t>(n));
+  }
+  f.close();
+
+  std::vector<std::string> loaded;
+  size_t pos = 0;
+  while (pos < content.size()) {
+    size_t nl = content.find('\n', pos);
+    if (nl == std::string::npos) nl = content.size();
+    std::string line = content.substr(pos, nl - pos);
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+    if (line.rfind("https://libgen.", 0) == 0) loaded.push_back(std::move(line));
+    pos = nl + 1;
+  }
+  if (loaded.empty()) return false;
+  libgenMirrors = std::move(loaded);
+  mirrorsFromCache = true;
+  LOG_INF("OLIB", "Loaded %u cached LibGen mirrors from SD", static_cast<unsigned>(libgenMirrors.size()));
+  return true;
+}
+
+void OpenLibraryActivity::saveCachedMirrors() const {
+  if (libgenMirrors.empty()) return;
+  ensureCacheDir();
+  HalFile f;
+  if (!Storage.openFileForWrite("OLIB", MIRRORS_CACHE_PATH, f)) return;
+  for (const auto& m : libgenMirrors) {
+    f.write(reinterpret_cast<const uint8_t*>(m.data()), m.size());
+    f.write(reinterpret_cast<const uint8_t*>("\n"), 1);
+  }
+  f.close();
+}
+
+std::string OpenLibraryActivity::shelfCachePath(const int shelfIdx) {
+  return std::string(CACHE_DIR) + "/ol_shelf_" + std::to_string(shelfIdx) + ".txt";
+}
+
+void OpenLibraryActivity::saveBookListTo(const char* path) const {
+  if (books.empty()) return;
+  ensureCacheDir();
+  HalFile f;
+  if (!Storage.openFileForWrite("OLIB", path, f)) return;
+  for (const auto& b : books) {
+    std::string line =
+        sanitizeField(b.title) + "\t" + sanitizeField(b.author) + "\t" + sanitizeField(b.year) + "\n";
+    f.write(reinterpret_cast<const uint8_t*>(line.data()), line.size());
+  }
+  f.close();
+}
+
+bool OpenLibraryActivity::loadBookListFrom(const char* path) {
+  HalFile f;
+  if (!Storage.openFileForRead("OLIB", path, f)) return false;
+  std::string content;
+  char buf[256];
+  int n;
+  while ((n = f.read(buf, sizeof(buf))) > 0 && content.size() < 4096) {
+    content.append(buf, static_cast<size_t>(n));
+  }
+  f.close();
+
+  std::vector<Book> restored;
+  size_t pos = 0;
+  while (pos < content.size() && restored.size() < MAX_BOOKS) {
+    size_t nl = content.find('\n', pos);
+    if (nl == std::string::npos) nl = content.size();
+    std::string line = content.substr(pos, nl - pos);
+    pos = nl + 1;
+    const size_t t1 = line.find('\t');
+    if (t1 == std::string::npos) continue;
+    const size_t t2 = line.find('\t', t1 + 1);
+    if (t2 == std::string::npos) continue;
+    Book b;
+    b.title = line.substr(0, t1);
+    b.author = line.substr(t1 + 1, t2 - t1 - 1);
+    b.year = line.substr(t2 + 1);
+    b.subtitle = b.author;
+    if (!b.year.empty()) {
+      if (!b.subtitle.empty()) b.subtitle += " · ";
+      b.subtitle += b.year;
+    }
+    if (!b.title.empty()) restored.push_back(std::move(b));
+  }
+  if (restored.empty()) return false;
+
+  RenderLock lock;
+  books = std::move(restored);
+  rebuildBookRows();
+  state = State::BROWSING;
+  lock.unlock();
+  requestUpdate();
+  return true;
+}
+
 void OpenLibraryActivity::activateIndex(const int index) {
   if (index < 0 || index >= static_cast<int>(rowItems.size())) return;
   app.clearTapFlash();
@@ -558,6 +668,19 @@ void OpenLibraryActivity::activateIndex(const int index) {
     }
     const size_t shelfIdx = static_cast<size_t>(index - 1);
     if (shelfIdx < std::size(SHELVES)) {
+      currentShelfIndex = static_cast<int>(shelfIdx);
+      const std::string cacheFile = shelfCachePath(currentShelfIndex);
+      if ((shelfFetchedMask & (1u << shelfIdx)) != 0) {
+        {
+          RenderLock lock;
+          releaseBooks();
+          view = View::BOOKS;
+          currentTitle = SHELVES[shelfIdx].title;
+          currentUrl = SHELVES[shelfIdx].url;
+        }
+        nav.reset();
+        if (loadBookListFrom(cacheFile.c_str())) return;
+      }
       fetchOpenLibraryList(SHELVES[shelfIdx].title, SHELVES[shelfIdx].url);
     }
     return;
@@ -574,6 +697,7 @@ void OpenLibraryActivity::activateIndex(const int index) {
   }
 
   Book chosen = books[index];
+  saveBookListTo(LAST_LIST_CACHE_PATH);
   downloadBook(std::move(chosen));
 }
 
@@ -583,8 +707,10 @@ void OpenLibraryActivity::performSearch(const std::string& query) {
     return;
   }
   searchQuery = query;
-  std::string url = "https://openlibrary.org/search.json?q=" + urlEncode(query) +
-                    "&limit=15&fields=key,title,author_name,first_publish_year,isbn";
+  currentShelfIndex = -1;
+  // Plain HTTP (~300ms, zero TLS handshake) + minimal fields (~1.3 KB total).
+  std::string url = "http://openlibrary.org/search.json?q=" + urlEncode(query) +
+                    "&limit=15&fields=title,author_name,first_publish_year";
   fetchOpenLibraryList("\"" + query + "\"", url);
 }
 
@@ -605,6 +731,8 @@ void OpenLibraryActivity::onBackButton() {
 }
 
 void OpenLibraryActivity::downloadFinished(bool) {
+  // Restore the book list instantly from SD cache instead of re-fetching Open Library!
+  if (view == View::BOOKS && loadBookListFrom(LAST_LIST_CACHE_PATH)) return;
   if (view == View::BOOKS && !currentUrl.empty()) {
     fetchOpenLibraryList(currentTitle, currentUrl);
   } else {
@@ -671,7 +799,7 @@ void OpenLibraryActivity::fetchOpenLibraryList(const std::string& title, const s
   nav.reset();
   beginLoading();
 
-  if (!waitForSavedWifi(7000)) {
+  if (!wifiConnected() && !waitForSavedWifi(7000)) {
     launchWifiSelection();
     return;
   }
@@ -682,25 +810,32 @@ void OpenLibraryActivity::fetchOpenLibraryList(const std::string& title, const s
   OlParseCtx ctx;
   ctx.out = &parsed;
   ctx.maxBooks = MAX_BOOKS;
-  JsonCallbacks cb{&ctx,           OlParseCtx::onKey,        OlParseCtx::onString, OlParseCtx::onNumber,
-                   OlParseCtx::onBool, OlParseCtx::onNull,   OlParseCtx::onObjectStart, OlParseCtx::onObjectEnd,
-                   OlParseCtx::onArrayStart, OlParseCtx::onArrayEnd};
+  JsonCallbacks cb{&ctx,
+                   OlParseCtx::onKey,
+                   OlParseCtx::onString,
+                   OlParseCtx::onNumber,
+                   OlParseCtx::onBool,
+                   OlParseCtx::onNull,
+                   OlParseCtx::onObjectStart,
+                   OlParseCtx::onObjectEnd,
+                   OlParseCtx::onArrayStart,
+                   OlParseCtx::onArrayEnd};
   StreamingJsonParser parser(cb);
 
   HttpDownloader::FetchOptions opts;
   opts.accept = "application/json";
-  opts.headers.push_back(BROWSER_UA);
 
   const bool ok = HttpDownloader::fetchUrl(
       url,
-      [&parser](const uint8_t* data, const size_t len) {
+      [&parser, &ctx](const uint8_t* data, const size_t len) {
         parser.feed(reinterpret_cast<const char*>(data), len);
-        return !parser.hasError();
+        // Early-abort stream as soon as MAX_BOOKS have been parsed.
+        return !parser.hasError() && !ctx.done;
       },
       opts);
 
   RenderLock lock;
-  if (!ok || parser.hasError()) {
+  if ((!ok && !ctx.done) || parser.hasError()) {
     state = State::ERROR;
     errorMessage = tr(STR_FETCH_FEED_FAILED);
     lock.unlock();
@@ -713,73 +848,79 @@ void OpenLibraryActivity::fetchOpenLibraryList(const std::string& title, const s
   state = books.empty() ? State::ERROR : State::BROWSING;
   if (books.empty()) errorMessage = tr(STR_NO_ENTRIES);
   lock.unlock();
+  if (!books.empty() && currentShelfIndex >= 0 && currentShelfIndex < static_cast<int>(std::size(SHELVES))) {
+    saveBookListTo(shelfCachePath(currentShelfIndex).c_str());
+    shelfFetchedMask |= static_cast<uint8_t>(1u << currentShelfIndex);
+  }
   requestUpdate();
 }
 
-void OpenLibraryActivity::ensureLibgenMirrors() {
-  static std::vector<std::string> cachedMirrors;
-  static unsigned long cachedAtMs = 0;
-  constexpr unsigned long MIRROR_TTL_MS = 15UL * 60 * 1000;
-
-  if (!cachedMirrors.empty() && millis() - cachedAtMs < MIRROR_TTL_MS) {
-    libgenMirrors = cachedMirrors;
-    return;
-  }
-  if (!libgenMirrors.empty()) return;
+void OpenLibraryActivity::ensureLibgenMirrors(const bool forceRefresh) {
+  if (!forceRefresh && !libgenMirrors.empty()) return;
+  if (!forceRefresh && loadCachedMirrors()) return;
 
   std::vector<SlumMirror> found;
   SlumParseCtx ctx;
   ctx.out = &found;
-  JsonCallbacks cb{&ctx,           SlumParseCtx::onKey,        SlumParseCtx::onString, SlumParseCtx::onNumber,
-                   SlumParseCtx::onBool, SlumParseCtx::onNull, SlumParseCtx::onObjectStart, SlumParseCtx::onObjectEnd,
-                   SlumParseCtx::onArrayStart, SlumParseCtx::onArrayEnd};
+  JsonCallbacks cb{&ctx,
+                   SlumParseCtx::onKey,
+                   SlumParseCtx::onString,
+                   SlumParseCtx::onNumber,
+                   SlumParseCtx::onBool,
+                   SlumParseCtx::onNull,
+                   SlumParseCtx::onObjectStart,
+                   SlumParseCtx::onObjectEnd,
+                   SlumParseCtx::onArrayStart,
+                   SlumParseCtx::onArrayEnd};
   StreamingJsonParser parser(cb);
 
   HttpDownloader::FetchOptions opts;
   opts.accept = "application/json";
-  opts.headers.push_back(BROWSER_UA);
 
-  if (HttpDownloader::fetchUrl(
-          SLUM_STATUS_URL,
-          [&parser](const uint8_t* data, const size_t len) {
-            parser.feed(reinterpret_cast<const char*>(data), len);
-            return !parser.hasError();
-          },
-          opts) &&
-      !found.empty()) {
+  HttpDownloader::fetchUrl(
+      SLUM_STATUS_URL,
+      [&parser, &ctx](const uint8_t* data, const size_t len) {
+        parser.feed(reinterpret_cast<const char*>(data), len);
+        // Early-abort as soon as the `libgen` site block finishes (skips the rest of status.json).
+        return !parser.hasError() && !ctx.finishedLibgen;
+      },
+      opts);
+
+  if (!found.empty()) {
     std::sort(found.begin(), found.end(),
               [](const SlumMirror& a, const SlumMirror& b) { return a.latencyMs < b.latencyMs; });
-    for (const auto& m : found) {
-      libgenMirrors.push_back(m.url);
-    }
-    cachedMirrors = libgenMirrors;
-    cachedAtMs = millis();
-    LOG_INF("OLIB", "Loaded %u LibGen mirrors from open-slum.org", static_cast<unsigned>(libgenMirrors.size()));
+    libgenMirrors.clear();
+    for (const auto& m : found) libgenMirrors.push_back(m.url);
+    mirrorsFromCache = false;
+    saveCachedMirrors();
+    LOG_INF("OLIB", "Refreshed %u LibGen mirrors from open-slum.org", static_cast<unsigned>(libgenMirrors.size()));
     return;
   }
 
-  libgenMirrors = {"https://libgen.bz", "https://libgen.li", "https://libgen.vg"};
-  LOG_INF("OLIB", "Using fallback LibGen mirrors");
+  if (libgenMirrors.empty()) {
+    libgenMirrors = {"https://libgen.bz", "https://libgen.li", "https://libgen.vg"};
+    mirrorsFromCache = false;
+    LOG_INF("OLIB", "Using fallback LibGen mirrors");
+  }
 }
 
 std::string OpenLibraryActivity::searchLibgenMirrorForEpub(const std::string& mirror, const std::string& query,
-                                                           const Book& book, const bool exactIsbn) {
+                                                           const Book& book) {
   std::string url = mirror + "/index.php?req=" + urlEncode(query) +
-                    "&columns%5B%5D=t&columns%5B%5D=a&columns%5B%5D=i"
+                    "&columns%5B%5D=t&columns%5B%5D=a"
                     "&objects%5B%5D=f&topics%5B%5D=l&topics%5B%5D=f&res=25&filesuns=all";
 
   LibgenRowMatch matcher;
   matcher.titleWords = tokenizeWords(book.title);
-  matcher.exactIsbn = exactIsbn;
   const auto authorWords = tokenizeWords(book.author);
   if (!authorWords.empty()) matcher.authorSurname = authorWords.back();
 
   std::string buf;
   buf.reserve(4096);
   bool inTable = false;
+  bool earlyMatched = false;
 
   HttpDownloader::FetchOptions opts;
-  opts.headers.push_back(BROWSER_UA);
 
   const bool ok = HttpDownloader::fetchUrl(
       url,
@@ -803,55 +944,49 @@ std::string OpenLibraryActivity::searchLibgenMirrorForEpub(const std::string& mi
           const size_t trEnd = buf.find("</tr>", trStart);
           if (trEnd == std::string::npos) {
             if (trStart > 0) buf.erase(0, trStart);
-            if (buf.size() > 8192) buf.clear();  // safety cap on malformed row
+            if (buf.size() > 8192) buf.clear();
             break;
           }
           matcher.evaluateRow(buf.substr(trStart, trEnd - trStart + 5));
           buf.erase(0, trEnd + 5);
-          // Early-abort once we hit a high-confidence English EPUB so we don't
-          // download the remaining 80 KB of search table HTML.
-          if (!matcher.bestMd5.empty() && (matcher.bestScore >= 100 || (exactIsbn && matcher.bestScore >= 40))) {
-            return false;
+          if (matcher.hasStrongMatch()) {
+            earlyMatched = true;
+            return false;  // Abort remaining ~80 KB of HTML immediately!
           }
         }
         return true;
       },
       opts);
 
-  if (!ok && matcher.bestMd5.empty()) return {};
+  if (!ok && !earlyMatched) return {};
   return matcher.bestMd5;
 }
 
 std::string OpenLibraryActivity::findLibgenMd5ForBook(const Book& book, std::string& matchedMirror) {
-  struct Attempt {
-    std::string query;
-    bool exactIsbn;
-  };
-  // Title + Author hits on the first try for ~95% of books; trying random
-  // Open Library edition ISBNs first often wastes 1-2 extra HTTPS round-trips.
-  std::vector<Attempt> attempts;
-  if (!book.title.empty()) {
-    std::string q = book.title;
-    if (!book.author.empty()) {
-      q += ' ';
-      q += book.author;
-    }
-    attempts.push_back({std::move(q), false});
+  std::string query = book.title;
+  if (!book.author.empty()) {
+    query += ' ';
+    query += book.author;
   }
-  if (!book.isbn1.empty()) attempts.push_back({book.isbn1, true});
+  if (query.empty()) return {};
 
-  for (const auto& mirror : libgenMirrors) {
-    bool mirrorResponded = false;
-    for (const auto& att : attempts) {
-      std::string md5 = searchLibgenMirrorForEpub(mirror, att.query, book, att.exactIsbn);
-      if (HttpDownloader::lastStatus() == 200) mirrorResponded = true;
+  for (int pass = 0; pass < 2; ++pass) {
+    bool anyMirrorResponded = false;
+    for (const auto& mirror : libgenMirrors) {
+      std::string md5 = searchLibgenMirrorForEpub(mirror, query, book);
+      if (HttpDownloader::lastStatus() == 200) anyMirrorResponded = true;
       if (!md5.empty()) {
         matchedMirror = mirror;
         return md5;
       }
-      if (!mirrorResponded) break;  // mirror unreachable; fail over to next mirror
+      if (anyMirrorResponded) return {};  // Mirror answered cleanly; book isn't on LibGen.
     }
-    if (mirrorResponded) break;  // mirror worked fine, book simply not on LibGen
+    // If all mirrors came from SD cache and none responded, refresh once from open-slum.org.
+    if (pass == 0 && !anyMirrorResponded && mirrorsFromCache) {
+      ensureLibgenMirrors(/*forceRefresh=*/true);
+      continue;
+    }
+    break;
   }
   return {};
 }
@@ -863,7 +998,6 @@ std::string OpenLibraryActivity::resolveLibgenGetUrl(const std::string& mirror, 
   std::string foundHref;
 
   HttpDownloader::FetchOptions opts;
-  opts.headers.push_back(BROWSER_UA);
 
   HttpDownloader::fetchUrl(
       url,
@@ -878,7 +1012,6 @@ std::string OpenLibraryActivity::resolveLibgenGetUrl(const std::string& mirror, 
           }
           if (end < buf.size()) {
             foundHref = buf.substr(pos, end - pos);
-            // Decode &amp; -> &
             size_t amp = 0;
             while ((amp = foundHref.find("&amp;", amp)) != std::string::npos) {
               foundHref.replace(amp, 5, "&");
@@ -897,18 +1030,22 @@ std::string OpenLibraryActivity::resolveLibgenGetUrl(const std::string& mirror, 
 
 void OpenLibraryActivity::downloadBook(Book book) {
   const std::string filename = downloadDestination(book);
+  // Set prepareLine BEFORE beginDownload() so beginDownload's single
+  // requestUpdate(true) renders it in one pass (saves a redundant ~500ms e-ink refresh).
   {
     RenderLock lock;
     releaseBooks();
-    state = State::DOWNLOADING;
-    statusMessage = book.title;
-    downloadProgress = 0;
-    downloadTotal = 0;
-    cancelDownload = false;
-    prepareLine = "Finding EPUB...";
+    prepareLine = "Finding EPUB on LibGen...";
   }
-  // Single clean status refresh before network lookups (instead of 4-5 flashes).
-  requestUpdate(true);
+  beginDownload(book.title);
+
+  if (!wifiConnected() && !waitForSavedWifi(7000)) {
+    RenderLock lock;
+    prepareLine.clear();
+    lock.unlock();
+    launchWifiSelection();
+    return;
+  }
 
   ensureLibgenMirrors();
 
@@ -940,8 +1077,7 @@ void OpenLibraryActivity::downloadBook(Book book) {
     prepareLine.clear();
   }
 
-  const std::vector<HttpDownloader::Header> headers = {BROWSER_UA};
-  const auto result = downloadFile(downloadUrl, filename, "", "", headers);
+  const auto result = downloadFile(downloadUrl, filename);
   if (result == HttpDownloader::OK && !verifyAndRegisterEpub(filename)) return;
   finishDownload(result);
 }

@@ -15,6 +15,7 @@
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/CatalogScreens.h"
 #include "components/icons/search32.h"
+#include "network/WifiFastConnect.h"
 
 void CatalogActivity::onEnter() {
   UiListActivity::onEnter();
@@ -57,28 +58,50 @@ bool CatalogActivity::startSavedWifiAsync() {
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
   }
-  WiFi.setSleep(false);
   if (WiFi.status() != WL_CONNECTED) {
-    WiFi.begin(creds->ssid.c_str(), creds->password.c_str());
+    wifi_fast::begin(creds->ssid.c_str(), creds->password.c_str());
   }
   return true;
 }
 
 bool CatalogActivity::waitForSavedWifi(const unsigned long timeoutMs) {
-  if (wifiConnected()) return true;
+  if (wifiConnected()) {
+    wifi_fast::saveCurrent();
+    return true;
+  }
   if (!startSavedWifiAsync()) return false;
   const unsigned long start = millis();
+  bool retriedFullScan = false;
   while (millis() - start < timeoutMs) {
-    if (wifiConnected()) return true;
+    if (wifiConnected()) {
+      wifi_fast::saveCurrent();
+      return true;
+    }
     const wl_status_t st = WiFi.status();
-    if (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL) return false;
+    const bool fastTimedOut = !retriedFullScan && (millis() - start >= 2500);
+    if (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL || fastTimedOut) {
+      if (!retriedFullScan) {
+        // Cached channel/BSSID may be stale (AP moved channels): clear and fall
+        // back to a normal scan with the saved credentials.
+        retriedFullScan = true;
+        wifi_fast::clear();
+        WiFi.disconnect(false);
+        startSavedWifiAsync();
+        continue;
+      }
+      return false;
+    }
     mappedInput.update(true);
     if (mappedInput.wasReleased(MappedInputManager::Button::Back) || mappedInput.wasHomeGesture()) {
       return false;
     }
-    delay(40);
+    delay(25);
   }
-  return wifiConnected();
+  if (wifiConnected()) {
+    wifi_fast::saveCurrent();
+    return true;
+  }
+  return false;
 }
 
 void CatalogActivity::fail(const StrId message) {
@@ -212,15 +235,20 @@ void CatalogActivity::beginDownload(const std::string& title) {
 void CatalogActivity::onDownloadProgress(const size_t downloaded, const size_t total) {
   downloadProgress = downloaded;
   downloadTotal = total;
-  // Home cancels immediately; other configured actions are deferred to the
-  // next main-loop pass by the transfer input pump.
-  mappedInput.update(true);
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) cancelDownload = true;
-  if (mappedInput.wasHomeGesture()) cancelDownload = goHomeAfterCancel = true;
-  routeTouch(mappedInput);
-  const int percent = total > 0 ? static_cast<int>(static_cast<uint64_t>(downloaded) * 100 / total) : 0;
   const unsigned long now = millis();
-  if (percent >= 100 || lastRenderedPercent < 0 || percent >= lastRenderedPercent + 5 ||
+  // Throttle input polling to ~12 Hz instead of every 2 KB socket chunk.
+  static unsigned long lastInputPollMs = 0;
+  if (now - lastInputPollMs >= 80 || downloaded >= total) {
+    lastInputPollMs = now;
+    // Home cancels immediately; other configured actions are deferred to the
+    // next main-loop pass by the transfer input pump.
+    mappedInput.update(true);
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) cancelDownload = true;
+    if (mappedInput.wasHomeGesture()) cancelDownload = goHomeAfterCancel = true;
+    routeTouch(mappedInput);
+  }
+  const int percent = total > 0 ? static_cast<int>(static_cast<uint64_t>(downloaded) * 100 / total) : 0;
+  if (percent >= 100 || lastRenderedPercent < 0 || percent >= lastRenderedPercent + 25 ||
       now - lastProgressUpdateMs >= 5000) {
     lastRenderedPercent = percent;
     lastProgressUpdateMs = now;
