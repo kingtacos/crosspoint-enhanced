@@ -1,5 +1,6 @@
 #include "JpegToFramebufferConverter.h"
 
+#include <BufferedFile.h>
 #include <FsHelpers.h>
 #include <GfxRenderer.h>
 #include <HalStorage.h>
@@ -53,28 +54,45 @@ struct JpegContext {
   uint32_t lastYieldMs{0};  // throttle state for yieldDuringDecode()
 };
 
-// File I/O callbacks use pFile->fHandle to access the HalFile*,
+// Buffered file handle for JPEGDEC: prevents SdFat's single 512 B sector cache
+// from thrashing between JPEG reads and streamed .pxc cache writes.
+struct JpegFileHandle {
+  HalFile file;
+  std::unique_ptr<serialization::BufferedFileReader> reader;
+};
+
+static inline uint8_t cleanGray(uint8_t g) {
+  // Clamp faint JPEG compression ringing on white paper backgrounds to pure
+  // white (and near-black to pure black) so Bayer dithering doesn't speckle.
+  if (g >= 245) return 255;
+  if (g <= 12) return 0;
+  return g;
+}
+
+// File I/O callbacks use pFile->fHandle to access the JpegFileHandle*,
 // avoiding the need for global file state.
 void* jpegOpen(const char* filename, int32_t* size) {
   // JPEGDEC releases this handle through jpegClose().
-  HalFile* f = new (std::nothrow) HalFile();
-  if (!f) {
+  auto* h = new (std::nothrow) JpegFileHandle();
+  if (!h) {
     LOG_ERR("JPG", "OOM: JPEG file handle");
     return nullptr;
   }
-  if (!Storage.openFileForRead("JPG", std::string(filename), *f)) {
-    delete f;
+  if (!Storage.openFileForRead("JPG", std::string(filename), h->file)) {
+    delete h;
     return nullptr;
   }
-  *size = f->size();
-  return f;
+  *size = h->file.size();
+  h->reader = makeUniqueNoThrow<serialization::BufferedFileReader>(h->file, 4096);
+  return h;
 }
 
 void jpegClose(void* handle) {
-  HalFile* f = reinterpret_cast<HalFile*>(handle);
-  if (f) {
-    f->close();
-    delete f;
+  auto* h = reinterpret_cast<JpegFileHandle*>(handle);
+  if (h) {
+    h->reader.reset();
+    h->file.close();
+    delete h;
   }
 }
 
@@ -83,18 +101,20 @@ void jpegClose(void* handle) {
 // MUST maintain iPos to match the actual file position, otherwise progressive
 // JPEGs with large headers fail during parsing.
 int32_t jpegRead(JPEGFILE* pFile, uint8_t* pBuf, int32_t len) {
-  HalFile* f = reinterpret_cast<HalFile*>(pFile->fHandle);
-  if (!f) return 0;
-  int32_t bytesRead = f->read(pBuf, len);
+  auto* h = reinterpret_cast<JpegFileHandle*>(pFile->fHandle);
+  if (!h || len <= 0) return 0;
+  int32_t bytesRead = h->reader ? static_cast<int32_t>(h->reader->read(pBuf, static_cast<size_t>(len)))
+                                : static_cast<int32_t>(h->file.read(pBuf, static_cast<size_t>(len)));
   if (bytesRead < 0) return 0;
   pFile->iPos += bytesRead;
   return bytesRead;
 }
 
 int32_t jpegSeek(JPEGFILE* pFile, int32_t pos) {
-  HalFile* f = reinterpret_cast<HalFile*>(pFile->fHandle);
-  if (!f) return -1;
-  if (!f->seek(pos)) return -1;
+  auto* h = reinterpret_cast<JpegFileHandle*>(pFile->fHandle);
+  if (!h) return -1;
+  const bool ok = h->reader ? h->reader->seek(static_cast<size_t>(pos)) : h->file.seek(static_cast<size_t>(pos));
+  if (!ok) return -1;
   pFile->iPos = pos;
   return pos;
 }
@@ -207,7 +227,7 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
       const uint8_t* row = &pixels[(dstY - blockY) * stride];
       for (int dstX = dstXStart; dstX < dstXEnd; dstX++) {
         const int outX = cfgX + dstX;
-        uint8_t gray = row[dstX - blockX];
+        const uint8_t gray = cleanGray(row[dstX - blockX]);
         uint8_t dithered;
         if (useDithering) {
           dithered = applyBayerDither4Level(gray, outX, outY);
@@ -330,24 +350,55 @@ int jpegDrawCallback(JPEGDRAW* pDraw) {
     return 1;
   }
 
-  // === Nearest-neighbor (downscale: fineScale < 1.0) ===
+  // === Area / box-filter downscale (fineScale < 1.0) ===
+  // Averages the exact source pixel box [ly0..ly1) x [lx0..lx1) inside the MCU
+  // block instead of single-pixel nearest-neighbor, preserving thin line art,
+  // floor-plan walls, and small embedded text cleanly in 4-level grayscale.
   for (int dstY = dstYStart; dstY < dstYEnd; dstY++) {
     const int outY = cfgY + dstY;
     pw.beginRow(outY);
     if (caching) cw.beginRow(outY, cacheOriginY);
-    const int32_t srcFyFP = dstY * invScaleFPY;
-    int ly = (srcFyFP >> FP_SHIFT) - blockY;
-    if (ly < 0) ly = 0;
-    if (ly >= blockH) ly = blockH - 1;
-    const uint8_t* row = &pixels[ly * stride];
+    int ly0 = ((dstY * invScaleFPY) >> FP_SHIFT) - blockY;
+    int ly1 = (((dstY + 1) * invScaleFPY + FP_MASK) >> FP_SHIFT) - blockY;
+    if (ly0 < 0) ly0 = 0;
+    if (ly0 >= blockH) ly0 = blockH - 1;
+    if (ly1 <= ly0) ly1 = ly0 + 1;
+    if (ly1 > blockH) ly1 = blockH;
+    const int boxH = ly1 - ly0;
+    const uint8_t* const row0 = &pixels[ly0 * stride];
+    const uint8_t* const row1 = (boxH >= 2) ? &pixels[(ly0 + 1) * stride] : row0;
 
     for (int dstX = dstXStart; dstX < dstXEnd; dstX++) {
       const int outX = cfgX + dstX;
-      const int32_t srcFxFP = dstX * invScaleFPX;
-      int lx = (srcFxFP >> FP_SHIFT) - blockX;
-      if (lx < 0) lx = 0;
-      if (lx >= validW) lx = validW - 1;
-      uint8_t gray = row[lx];
+      int lx0 = ((dstX * invScaleFPX) >> FP_SHIFT) - blockX;
+      int lx1 = (((dstX + 1) * invScaleFPX + FP_MASK) >> FP_SHIFT) - blockX;
+      if (lx0 < 0) lx0 = 0;
+      if (lx0 >= validW) lx0 = validW - 1;
+      if (lx1 <= lx0) lx1 = lx0 + 1;
+      if (lx1 > validW) lx1 = validW;
+      const int boxW = lx1 - lx0;
+
+      uint8_t gray;
+      if (boxH == 2 && boxW == 2) {
+        gray = static_cast<uint8_t>((row0[lx0] + row0[lx0 + 1] + row1[lx0] + row1[lx0 + 1] + 2) >> 2);
+      } else if (boxH == 1 && boxW == 1) {
+        gray = row0[lx0];
+      } else if (boxH == 1 && boxW == 2) {
+        gray = static_cast<uint8_t>((row0[lx0] + row0[lx0 + 1] + 1) >> 1);
+      } else if (boxH == 2 && boxW == 1) {
+        gray = static_cast<uint8_t>((row0[lx0] + row1[lx0] + 1) >> 1);
+      } else {
+        uint32_t sum = 0;
+        for (int sy = ly0; sy < ly1; sy++) {
+          const uint8_t* r = &pixels[sy * stride];
+          for (int sx = lx0; sx < lx1; sx++) {
+            sum += r[sx];
+          }
+        }
+        const uint32_t cnt = static_cast<uint32_t>(boxH * boxW);
+        gray = static_cast<uint8_t>((sum + (cnt >> 1)) / cnt);
+      }
+      gray = cleanGray(gray);
 
       uint8_t dithered;
       if (useDithering) {
@@ -423,7 +474,29 @@ bool JpegToFramebufferConverter::decodeToFramebuffer(const std::string& imagePat
   ctx.screenWidth = renderer.getScreenWidth();
   ctx.screenHeight = renderer.getScreenHeight();
 
-  int rc = jpeg->open(imagePath.c_str(), jpegOpen, jpegClose, jpegRead, jpegSeek, jpegDrawCallback);
+  // Fast path: load <= 80 KB JPEGs completely into RAM so JPEGDEC never touches
+  // the SD card while .pxc rows stream out (eliminates SdFat 1-sector thrashing).
+  constexpr size_t MAX_RAM_JPEG_BYTES = 80 * 1024;
+  std::unique_ptr<uint8_t[]> ramJpeg;
+  size_t ramJpegSize = 0;
+  {
+    HalFile probe;
+    if (Storage.openFileForRead("JPG", imagePath, probe)) {
+      const size_t fsz = probe.size();
+      if (fsz > 0 && fsz <= MAX_RAM_JPEG_BYTES && ESP.getFreeHeap() >= fsz + 64 * 1024 &&
+          ESP.getMaxAllocHeap() >= fsz + 16 * 1024) {
+        auto buf = makeUniqueNoThrow<uint8_t[]>(fsz);
+        if (buf && probe.read(buf.get(), fsz) == static_cast<int>(fsz)) {
+          ramJpeg = std::move(buf);
+          ramJpegSize = fsz;
+        }
+      }
+      probe.close();
+    }
+  }
+
+  int rc = ramJpeg ? jpeg->openRAM(ramJpeg.get(), static_cast<int>(ramJpegSize), jpegDrawCallback)
+                   : jpeg->open(imagePath.c_str(), jpegOpen, jpegClose, jpegRead, jpegSeek, jpegDrawCallback);
   const ScopedCleanup cleanup{[&jpeg]() { jpeg->close(); }};
   if (rc != 1) {
     LOG_ERR("JPG", "Failed to open JPEG (err=%d): %s", jpeg->getLastError(), imagePath.c_str());

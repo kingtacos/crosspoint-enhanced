@@ -451,20 +451,31 @@ void EpubReaderActivity::backgroundBuildTick() {
 }
 
 void EpubReaderActivity::predecodeNextPageImageTick() {
+  if (millis() - lastRenderCompleteMs < 300) return;
   RenderLock lock(RenderLock::Mode::Try);
   if (!lock.ownsLock() || overlay != Overlay::None || !section || !epub) return;
   if (buttonContactClosed() || anyButtonPressed() || pendingManualTurn != 0) return;
-  const int nextIdx = section->currentPage + 1;
-  if (nextIdx >= section->pageCount) return;
-  if (currentSpineIndex == lastPredecodedSpine && nextIdx == lastPredecodedPage) return;
   if (ESP.getFreeHeap() < 48 * 1024 || ESP.getMaxAllocHeap() < 24 * 1024) return;
 
-  lastPredecodedSpine = currentSpineIndex;
-  lastPredecodedPage = nextIdx;
+  // Look up to 2 pages ahead (one page per idle tick) so back-to-back illustrated
+  // pages (e.g. floor plans) are already decoded into .pxc before the user taps Next.
+  const int p1 = section->currentPage + 1;
+  const int p2 = section->currentPage + 2;
+  int targetIdx = -1;
+  if (p1 < section->pageCount && (currentSpineIndex != lastPredecodedSpine || lastPredecodedPage < p1)) {
+    targetIdx = p1;
+  } else if (p2 < section->pageCount && (currentSpineIndex != lastPredecodedSpine || lastPredecodedPage < p2)) {
+    targetIdx = p2;
+  } else {
+    return;
+  }
 
-  // Load next page metadata from section cache and silently decode any uncached
+  lastPredecodedSpine = currentSpineIndex;
+  lastPredecodedPage = targetIdx;
+
+  // Load target page metadata from section cache and silently decode any uncached
   // image into its .pxc SD cache (using a 1-row stack strip so live fb is untouched).
-  auto nextPage = section->loadPage(nextIdx);
+  auto nextPage = section->loadPage(targetIdx);
   if (nextPage && nextPage->hasImages()) {
     nextPage->precacheImages(renderer);
   }
