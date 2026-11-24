@@ -426,8 +426,8 @@ constexpr std::array STYLE_LENGTH_FIELDS = {
 };
 constexpr size_t STYLE_LENGTH_FIELD_COUNT = STYLE_LENGTH_FIELDS.size();
 constexpr size_t STYLE_WIRE_BYTES =
-    5 + STYLE_LENGTH_FIELD_COUNT * (sizeof(decltype(CssLength::value)) + 1) + 6 + 13 + sizeof(uint32_t);
-constexpr uint32_t CSS_DEFINED_BITS_MASK = (1u << 31) - 1;
+    5 + STYLE_LENGTH_FIELD_COUNT * (sizeof(decltype(CssLength::value)) + 1) + 6 + 15 + sizeof(uint32_t);
+constexpr uint32_t CSS_DEFINED_BITS_MASK = 0xFFFFFFFFu;
 constexpr uint8_t MAX_INITIAL_LETTER = 6;
 
 void encodeStyleWire(const CssStyle& style, uint8_t (&out)[STYLE_WIRE_BYTES]) {
@@ -461,6 +461,8 @@ void encodeStyleWire(const CssStyle& style, uint8_t (&out)[STYLE_WIRE_BYTES]) {
   out[offset++] = style.floatLeft ? 1 : 0;
   out[offset++] = style.initialLetter;
   out[offset++] = style.preserveWhitespace ? 1 : 0;
+  out[offset++] = static_cast<uint8_t>(style.textTransform);
+  out[offset++] = static_cast<uint8_t>(style.letterSpacingPx);
 
   uint32_t definedBits = 0;
   if (style.defined.textAlign) definedBits |= 1 << 0;
@@ -494,6 +496,7 @@ void encodeStyleWire(const CssStyle& style, uint8_t (&out)[STYLE_WIRE_BYTES]) {
   if (style.defined.floatLeft) definedBits |= 1 << 28;
   if (style.defined.initialLetter) definedBits |= 1 << 29;
   if (style.defined.whiteSpace) definedBits |= 1u << 30;
+  if (style.defined.textTransform) definedBits |= 1u << 31;
   memcpy(out + offset, &definedBits, sizeof(definedBits));
 }
 
@@ -567,6 +570,10 @@ bool decodeStyleWire(const uint8_t (&in)[STYLE_WIRE_BYTES], CssStyle& style) {
   const uint8_t preserveWhitespace = in[offset++];
   if (preserveWhitespace > 1) return false;
   style.preserveWhitespace = preserveWhitespace != 0;
+  const uint8_t textTransform = in[offset++];
+  if (textTransform > static_cast<uint8_t>(CssTextTransform::Capitalize)) return false;
+  style.textTransform = static_cast<CssTextTransform>(textTransform);
+  style.letterSpacingPx = static_cast<int8_t>(in[offset++]);
 
   uint32_t definedBits = 0;
   memcpy(&definedBits, in + offset, sizeof(definedBits));
@@ -602,6 +609,7 @@ bool decodeStyleWire(const uint8_t (&in)[STYLE_WIRE_BYTES], CssStyle& style) {
   style.defined.floatLeft = (definedBits & 1 << 28) != 0;
   style.defined.initialLetter = (definedBits & 1 << 29) != 0;
   style.defined.whiteSpace = (definedBits & 1u << 30) != 0;
+  style.defined.textTransform = (definedBits & 1u << 31) != 0;
   return true;
 }
 
@@ -1083,6 +1091,32 @@ void CssParser::parseDeclarationIntoStyle(std::string_view decl, CssStyle& style
     const std::string_view listStyleValue = stripTrailingImportant(value);
     style.listStyleType = iequalsAscii(listStyleValue, "none") ? CssListStyleType::None : CssListStyleType::Disc;
     style.defined.listStyleType = 1;
+  } else if (iequalsAscii(name, "text-transform")) {
+    const std::string_view tt = stripTrailingImportant(value);
+    if (iequalsAscii(tt, "uppercase")) {
+      style.textTransform = CssTextTransform::Uppercase;
+      style.defined.textTransform = 1;
+    } else if (iequalsAscii(tt, "lowercase")) {
+      style.textTransform = CssTextTransform::Lowercase;
+      style.defined.textTransform = 1;
+    } else if (iequalsAscii(tt, "capitalize")) {
+      style.textTransform = CssTextTransform::Capitalize;
+      style.defined.textTransform = 1;
+    } else if (iequalsAscii(tt, "none")) {
+      style.textTransform = CssTextTransform::None;
+      style.defined.textTransform = 1;
+    }
+  } else if (iequalsAscii(name, "letter-spacing")) {
+    const std::string_view ls = stripTrailingImportant(value);
+    if (iequalsAscii(ls, "normal")) {
+      style.letterSpacingPx = 0;
+    } else {
+      CssLength len;
+      if (tryInterpretLength(ls, len)) {
+        const float px = len.toPixels(20.0f);
+        style.letterSpacingPx = static_cast<int8_t>(std::clamp(static_cast<int>(std::lround(px)), -1, 5));
+      }
+    }
   }
 }
 

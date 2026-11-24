@@ -941,7 +941,17 @@ void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fo
             usedW += wordWidths[k];
           }
           const int rem = effW - usedW - calculateRubyExtraEndOffset(lineStart, lineEnd, renderer, fontId);
-          const bool tooLoose = isJustified ? (gaps > 0 ? rem > gaps * 7 : rem > effW / 5) : (rem > effW / 4);
+          // Avoid hyphen ladders: if the previous line already ends with a hyphen,
+          // only hyphenate this line if it is genuinely very loose.
+          bool prevHyphen = false;
+          if (li > 0 && lineStart > 0) {
+            const auto prevEndIdx = lineStart - 1;
+            const auto prevWord = wordAt(prevEndIdx);
+            prevHyphen = (wordStyles[prevEndIdx] & TextBlock::DISCRETIONARY_HYPHEN_FLAG) != 0 ||
+                         (!prevWord.empty() && prevWord.back() == '-');
+          }
+          const int gapThresh = prevHyphen ? 12 : 7;
+          const bool tooLoose = isJustified ? (gaps > 0 ? rem > gaps * gapThresh : rem > effW / 5) : (rem > effW / 4);
           if (tooLoose && lineEnd < words.size()) {
             const int spaceW =
                 wordContinues[lineEnd]
@@ -1285,7 +1295,13 @@ std::vector<size_t> ParsedText::computeLineBreaks(const GfxRenderer& renderer, c
 
       int cost;
       if (j == totalWordCount - 1) {
-        cost = 0;  // Last line
+        // Last line: penalize a lonely short single-word stub ("runt") so the DP
+        // pulls a word down from the penultimate line whenever it can cleanly.
+        if (j == static_cast<size_t>(i) && i > 0 && currlen < effectivePageWidth / 5) {
+          cost = isJustified ? 50000 : 2000;
+        } else {
+          cost = 0;
+        }
       } else {
         const int remainingSpace = effectivePageWidth - currlen;
         long long lineBadness;
@@ -1702,12 +1718,45 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
 
   // For justified text, compute per-gap extra to distribute remaining space evenly.
   // extraEndOffset reserves space for any ruby group at the right edge of the line.
-  const int spareSpace =
+  BlockStyle lineBlockStyle = blockStyle;
+  std::vector<uint16_t> microWordWidths;
+  int spareSpace =
       effectivePageWidth + leftHangPx + rightHangPx - extraStartOffset - extraEndOffset - lineWordWidthSum -
       totalNaturalGaps;
-  const int justifyExtra = (effectiveAlignment == CssTextAlign::Justify && !isLastLine)
-                               ? computeJustifyExtra(spareSpace, actualGapCount)
-                               : 0;
+  int justifyExtra = (effectiveAlignment == CssTextAlign::Justify && !isLastLine)
+                         ? computeJustifyExtra(spareSpace, actualGapCount)
+                         : 0;
+
+  // Per-line micro-typography (Kindle KFX / pdfTeX microtype): when a justified
+  // LTR line still has wide word gaps (>= 6 px extra per space), add +1 px of
+  // subtle letter-spacing across the line if it fits. Absorbs ~35-45 px invisibly
+  // across the glyphs and eliminates remaining whitespace rivers.
+  if (!blockStyle.isRtl && !hasRtlWord && effectiveAlignment == CssTextAlign::Justify && !isLastLine &&
+      actualGapCount >= MIN_JUSTIFY_GAPS && justifyExtra >= 6 && blockStyle.characterSpacing < 2) {
+    const int8_t microTrack = static_cast<int8_t>(blockStyle.characterSpacing + 1);
+    microWordWidths.resize(lineWordCount);
+    int microWordSum = 0;
+    for (size_t wi = 0; wi < lineWordCount; ++wi) {
+      const size_t logicalIdx = lastBreakAt + wi;
+      const int wf = wordFontId(logicalIdx, fontId);
+      const auto ws = getWordStyleAt(logicalIdx);
+      const uint16_t mw = measureFocusWordWidth(renderer, wf, lineWords[wi], ws, wordFocusBoundary[logicalIdx],
+                                                microTrack, wordSpacingPercent);
+      microWordWidths[wi] = mw;
+      microWordSum += mw;
+    }
+    const int microSpare =
+        effectivePageWidth + leftHangPx + rightHangPx - extraStartOffset - extraEndOffset - microWordSum -
+        totalNaturalGaps;
+    if (microSpare >= 0 && microWordSum > lineWordWidthSum) {
+      lineBlockStyle.characterSpacing = microTrack;
+      spareSpace = microSpare;
+      justifyExtra = computeJustifyExtra(spareSpace, actualGapCount);
+    } else {
+      microWordWidths.clear();
+    }
+  }
+
   // Distribute integer-division remainder (+1 px across the first `justifyRem`
   // gaps) so justified lines land pixel-exact flush on the right margin.
   int justifyRem = (effectiveAlignment == CssTextAlign::Justify && !isLastLine && actualGapCount >= MIN_JUSTIFY_GAPS &&
@@ -1913,14 +1962,15 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
       }
 
       for (size_t wordIdx = 0; wordIdx < lineWordCount; wordIdx++) {
+        const uint16_t curWordW = microWordWidths.empty() ? wordWidths[lastBreakAt + wordIdx] : microWordWidths[wordIdx];
         lineXPos.push_back(static_cast<int16_t>(xpos));
 
         const bool nextIsContinuation = wordIdx + 1 < lineWordCount && continuesVec[lastBreakAt + wordIdx + 1];
         if (nextIsContinuation) {
-          int advance = wordWidths[lastBreakAt + wordIdx];
+          int advance = curWordW;
           advance +=
               renderer.getKerning(fontId, lastCodepoint(lineWords[wordIdx]), firstCodepoint(lineWords[wordIdx + 1]),
-                                  lineWordStyles[wordIdx], blockStyle.characterSpacing);
+                                  lineWordStyles[wordIdx], lineBlockStyle.characterSpacing);
           // wordIdx > 0 mirrors the gap accounting above (which skips index 0): a leading
           // no-break space must not receive justifyExtra, or the line over-stretches by one
           // gap and the last word is pushed past the right margin (issue #2185).
@@ -1938,7 +1988,7 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
           bool nextNoSpace = false;
           if (wordIdx + 1 < lineWordCount) {
             nextNoSpace = noSpaceBeforeVec[lastBreakAt + wordIdx + 1];
-            gap = nextNoSpace ? blockStyle.characterSpacing
+            gap = nextNoSpace ? lineBlockStyle.characterSpacing
                               : scaleSpace(renderer.getSpaceAdvance(fontId, lastCodepoint(lineWords[wordIdx]),
                                                                     firstCodepoint(lineWords[wordIdx + 1]),
                                                                     lineWordStyles[wordIdx]),
@@ -1951,7 +2001,7 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
               --justifyRem;
             }
           }
-          xpos += wordWidths[lastBreakAt + wordIdx] + gap;
+          xpos += curWordW + gap;
         }
       }
     }
@@ -2049,7 +2099,7 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
   if (!lineHasFocusSplit) {
     // TextBlock flattens the vectors into its arena; they stay owned here and die at return.
     auto block = makeUniqueNoThrow<TextBlock>(lineWords, lineXPos, lineWordStyles, std::vector<uint8_t>{},
-                                              std::vector<uint16_t>{}, blockStyle, std::move(lineRubyTexts),
+                                              std::vector<uint16_t>{}, lineBlockStyle, std::move(lineRubyTexts),
                                               std::move(lineLinks), sourceRanges, paragraphStartWord);
     if (!block || !block->valid() || !attachWordFonts(*block)) {
       LOG_ERR("PTX", "Dropping line: TextBlock or arena allocation failed");
@@ -2077,13 +2127,13 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
     const bool rtl = BidiUtils::startsWithRtl(lineWords[i].c_str());
     outSplitX.push_back(boundary == 0 ? 0
                         : rtl         ? measureFocusRtlSplitAdvance(renderer, wordFont, lineWords[i], style, boundary,
-                                                                    blockStyle.characterSpacing)
+                                                                    lineBlockStyle.characterSpacing)
                                       : measureFocusPrefixAdvance(renderer, wordFont, lineWords[i], style, boundary,
-                                                                  blockStyle.characterSpacing));
+                                                                  lineBlockStyle.characterSpacing));
   }
 
   auto block =
-      makeUniqueNoThrow<TextBlock>(lineWords, lineXPos, lineWordStyles, outBoundaries, outSplitX, blockStyle,
+      makeUniqueNoThrow<TextBlock>(lineWords, lineXPos, lineWordStyles, outBoundaries, outSplitX, lineBlockStyle,
                                    std::move(lineRubyTexts), std::move(lineLinks), sourceRanges, paragraphStartWord);
   if (!block || !block->valid() || !attachWordFonts(*block)) {
     LOG_ERR("PTX", "Dropping line: TextBlock or arena allocation failed");

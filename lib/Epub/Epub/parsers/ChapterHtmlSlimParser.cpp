@@ -185,6 +185,10 @@ void ChapterHtmlSlimParser::applyInlinePresentationToEntry(StyleStackEntry& entr
     entry.hasSmallCaps = true;
     entry.smallCaps = css.smallCaps;
   }
+  if (css.hasTextTransform()) {
+    entry.hasTextTransform = true;
+    entry.textTransform = css.textTransform;
+  }
 }
 
 void ChapterHtmlSlimParser::applyVerticalAlignToEntry(StyleStackEntry& entry, const CssStyle& css) {
@@ -203,8 +207,8 @@ void ChapterHtmlSlimParser::pushBlockTextStyleEntry(const CssStyle& cssStyle) {
       cssStyle.hasFontSize() || std::any_of(inlineStyleStack.begin(), inlineStyleStack.end(),
                                             [](const StyleStackEntry& entry) { return entry.hasFontScale; });
   if (!cssStyle.hasFontWeight() && !cssStyle.hasFontStyle() && !cssStyle.hasTextDecoration() &&
-      !cssStyle.hasSmallCaps() && !cssStyle.defined.whiteSpace && !cssStyle.hasDirection() &&
-      !cssStyle.hasTextAlign() && !sized) {
+      !cssStyle.hasSmallCaps() && !cssStyle.hasTextTransform() && !cssStyle.defined.whiteSpace &&
+      !cssStyle.hasDirection() && !cssStyle.hasTextAlign() && !sized) {
     return;
   }
 
@@ -264,6 +268,8 @@ void ChapterHtmlSlimParser::updateEffectiveInlineStyle() {
   effectiveTextDecoration =
       currentCssStyle.hasTextDecoration() ? currentCssStyle.textDecoration : CssTextDecoration::None;
   effectiveSmallCaps = currentCssStyle.hasSmallCaps() && currentCssStyle.smallCaps;
+  effectiveTextTransform =
+      currentCssStyle.hasTextTransform() ? currentCssStyle.textTransform : CssTextTransform::None;
   effectivePreserveWhitespace = currentCssStyle.defined.whiteSpace && currentCssStyle.preserveWhitespace;
   bool paragraphDirectionDefined = false;
   bool paragraphIsRtl = false;
@@ -295,6 +301,9 @@ void ChapterHtmlSlimParser::updateEffectiveInlineStyle() {
     if (entry.hasWhiteSpace) effectivePreserveWhitespace = entry.preserveWhitespace;
     if (entry.hasSmallCaps) {
       effectiveSmallCaps = entry.smallCaps;
+    }
+    if (entry.hasTextTransform) {
+      effectiveTextTransform = entry.textTransform;
     }
     if (entry.hasDirection) {
       effectiveDirectionDefined = true;
@@ -567,8 +576,10 @@ void ChapterHtmlSlimParser::layoutCurrentBlock(const bool includeLastLine) {
     applyTopSpacing();
     layoutDropCapLines(layoutFontId, effectiveWidth, emitLine, includeLastLine);
   }
+  const int8_t effectiveCharSpacing =
+      static_cast<int8_t>(std::clamp(static_cast<int>(characterSpacing) + static_cast<int>(currentCssStyle.letterSpacingPx), -2, 6));
   currentTextBlock->layoutAndExtractLines(renderer, layoutFontId, effectiveWidth, emitLine, includeLastLine,
-                                          characterSpacing, wordSpacingPercent, SIZE_MAX, &stopRequested);
+                                          effectiveCharSpacing, wordSpacingPercent, SIZE_MAX, &stopRequested);
   layoutParagraph = nullptr;
 }
 
@@ -723,7 +734,76 @@ void ChapterHtmlSlimParser::flushPartWordBuffer() {
 
   // flush the buffer
   partWordBuffer[partWordBufferIndex] = '\0';
-  const size_t wordBytes = static_cast<size_t>(partWordBufferIndex);
+
+  // Smart typography + CSS text-transform on prose words (skip <pre>/<code>).
+  std::string styledWord;
+  const char* wordToEmit = partWordBuffer;
+  if (!effectivePreserveWhitespace) {
+    bool needsSmart = false;
+    for (int k = 0; k < partWordBufferIndex; ++k) {
+      const char c = partWordBuffer[k];
+      if (c == '"' || c == '\'' || (c == '-' && k + 1 < partWordBufferIndex && partWordBuffer[k + 1] == '-') ||
+          (c == '.' && k + 2 < partWordBufferIndex && partWordBuffer[k + 1] == '.' && partWordBuffer[k + 2] == '.')) {
+        needsSmart = true;
+        break;
+      }
+    }
+    if (needsSmart || effectiveTextTransform != CssTextTransform::None) {
+      styledWord.reserve(static_cast<size_t>(partWordBufferIndex) + 12);
+      for (int k = 0; k < partWordBufferIndex; ++k) {
+        const char c = partWordBuffer[k];
+        if (needsSmart && c == '-' && k + 1 < partWordBufferIndex && partWordBuffer[k + 1] == '-') {
+          // "--" (or "---") -> em-dash (U+2014)
+          styledWord.append("\xE2\x80\x94", 3);
+          ++k;
+          if (k + 1 < partWordBufferIndex && partWordBuffer[k + 1] == '-') ++k;
+          continue;
+        }
+        if (needsSmart && c == '.' && k + 2 < partWordBufferIndex && partWordBuffer[k + 1] == '.' &&
+            partWordBuffer[k + 2] == '.') {
+          // "..." -> horizontal ellipsis (U+2026)
+          styledWord.append("\xE2\x80\xA6", 3);
+          k += 2;
+          continue;
+        }
+        if (needsSmart && c == '"') {
+          const bool openQuote =
+              (k == 0 && !nextWordContinues) ||
+              (k > 0 && (partWordBuffer[k - 1] == '(' || partWordBuffer[k - 1] == '[' || partWordBuffer[k - 1] == '-'));
+          styledWord.append(openQuote ? "\xE2\x80\x9C" : "\xE2\x80\x9D", 3);
+          continue;
+        }
+        if (needsSmart && c == '\'') {
+          const bool openQuote =
+              (k == 0 && !nextWordContinues && partWordBufferIndex > 1) ||
+              (k > 0 && (partWordBuffer[k - 1] == '(' || partWordBuffer[k - 1] == '[' || partWordBuffer[k - 1] == '"'));
+          styledWord.append(openQuote ? "\xE2\x80\x98" : "\xE2\x80\x99", 3);
+          continue;
+        }
+        styledWord.push_back(c);
+      }
+      if (effectiveTextTransform == CssTextTransform::Uppercase) {
+        for (char& ch : styledWord) {
+          if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 32);
+        }
+      } else if (effectiveTextTransform == CssTextTransform::Lowercase) {
+        for (char& ch : styledWord) {
+          if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32);
+        }
+      } else if (effectiveTextTransform == CssTextTransform::Capitalize) {
+        for (char& ch : styledWord) {
+          if (ch >= 'a' && ch <= 'z') {
+            ch = static_cast<char>(ch - 32);
+            break;
+          }
+          if (ch >= 'A' && ch <= 'Z') break;
+        }
+      }
+      wordToEmit = styledWord.c_str();
+    }
+  }
+
+  const size_t wordBytes = styledWord.empty() ? static_cast<size_t>(partWordBufferIndex) : styledWord.size();
   if (insideTableCell && !tableRowStacked && tableRowTextBytes + wordBytes > MAX_GRID_TABLE_ROW_BYTES) {
     fallbackTableRowToStacked();
   }
@@ -746,8 +826,8 @@ void ChapterHtmlSlimParser::flushPartWordBuffer() {
       inlineScale > 0.0f && (inlineSize.valid || inlineScale != currentTextBlock->getBlockStyle().fontScale)
           ? currentTextBlock->sizeSlotFor(std::clamp(inlineScale, 0.5f, 3.0f))
           : 0;
-  currentTextBlock->addWord(partWordBuffer, fontStyle, false, nextWordContinues, partWordVisibleOffset, linkId,
-                            sizeSlot, effectivePreserveWhitespace);
+  currentTextBlock->addWord(wordToEmit, fontStyle, false, nextWordContinues, partWordVisibleOffset, linkId, sizeSlot,
+                            effectivePreserveWhitespace);
   if (insideTableCell && !tableRowStacked) {
     tableRowTextBytes += wordBytes;
     size_t rowWords = currentTextBlock->size();
@@ -2275,7 +2355,8 @@ void ChapterHtmlSlimParser::startElement(void* userData, const char* name, const
     const float tagScale = strcmp(name, "small") == 0 ? 0.83f : (strcmp(name, "big") == 0 ? 1.2f : 0.0f);
     const bool sized = cssStyle.hasFontSize() || tagScale > 0.0f;
     if (sized || cssStyle.hasFontWeight() || cssStyle.hasFontStyle() || cssStyle.hasTextDecoration() ||
-        cssStyle.hasSmallCaps() || cssStyle.defined.whiteSpace || cssStyle.hasDirection() ||
+        cssStyle.hasSmallCaps() || cssStyle.hasTextTransform() || cssStyle.defined.whiteSpace ||
+        cssStyle.hasDirection() ||
         cssStyle.hasVerticalAlign() || inheritedTableTextAlign) {
       // Flush buffer before style change so preceding text gets current style
       if (self->partWordBufferIndex > 0) {
