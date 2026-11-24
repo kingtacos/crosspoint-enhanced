@@ -92,3 +92,47 @@ class InflateStream {
   // One-shot mode: tinfl needs the output buffer start for back-references.
   uint8_t* oneShotStart = nullptr;
 };
+
+// Push-based streaming RFC 1952 gzip decompressor wrapping miniz's tinfl.
+// Ideal for HTTP Content-Encoding: gzip callbacks where compressed chunks are
+// pushed as they arrive from the socket.
+class GzipPushStream {
+ public:
+  using EmitFn = bool (*)(void* ctx, const uint8_t* data, size_t len);
+
+  GzipPushStream() = default;
+  ~GzipPushStream();
+  GzipPushStream(const GzipPushStream&) = delete;
+  GzipPushStream& operator=(const GzipPushStream&) = delete;
+
+  bool init();
+  void deinit();
+
+  // Push compressed gzip bytes; emits decompressed chunks via emit(ctx, ...).
+  // Returns false on corrupt gzip header/stream or if emit returns false.
+  bool push(const uint8_t* data, size_t len, EmitFn emit, void* ctx);
+
+ private:
+  enum class Phase : uint8_t {
+    Header,
+    ExtraLen,
+    ExtraData,
+    Name,
+    Comment,
+    HeaderCrc,
+    Body,
+    Done,
+  };
+
+  tinfl_decompressor_tag* state = nullptr;
+  uint8_t* window = nullptr;
+  uint8_t* arenaBase = nullptr;
+  size_t windowPos = 0;
+
+  Phase phase = Phase::Header;
+  uint8_t hdrPos = 0;
+  uint8_t flg = 0;
+  uint16_t extraRem = 0;
+  uint8_t extraLenBytes = 0;
+  uint8_t hcrcRem = 0;
+};

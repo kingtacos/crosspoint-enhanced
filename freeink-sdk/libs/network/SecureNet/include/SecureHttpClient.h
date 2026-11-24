@@ -470,9 +470,12 @@ class SecureHttpClient {
       _plain.setConnectionTimeout(_timeoutMs);
       IPAddress ip;
       if (!Network.hostByName(_host.c_str(), ip) || !_plain.connect(ip, _port)) return false;
+      _plain.setNoDelay(true);
       _conn = &_plain;
       _connHttps = false;
     }
+    _rxPos = 0;
+    _rxLen = 0;
     _connHost = _host;
     _connPort = _port;
     return true;
@@ -483,6 +486,8 @@ class SecureHttpClient {
       _conn->stop();
       _conn = nullptr;
     }
+    _rxPos = 0;
+    _rxLen = 0;
     _connHost.clear();
     _connPort = 0;
     _connHttps = false;
@@ -532,24 +537,56 @@ class SecureHttpClient {
     return true;
   }
 
-  // Reads one CRLF-terminated line (CR stripped). Returns false on timeout, a
-  // closed connection with no pending data, or an over-long line.
+  int readBuffered(Client& c, uint8_t* dst, size_t len) {
+    if (_rxPos < _rxLen) {
+      const size_t avail = _rxLen - _rxPos;
+      const size_t take = avail < len ? avail : len;
+      memcpy(dst, _rxBuf + _rxPos, take);
+      _rxPos += take;
+      if (_rxPos == _rxLen) _rxPos = _rxLen = 0;
+      return static_cast<int>(take);
+    }
+    return c.read(dst, len);
+  }
+
+  // Reads one CRLF-terminated line (CR stripped) from the buffered RX stream.
+  // Returns false on timeout, a closed connection with no pending data, or an over-long line.
   bool readLine(Client& c, std::string& line, unsigned long deadline, const AbortCallback& shouldAbort = nullptr) {
     line.clear();
+    uint8_t emptyPolls = 0;
     while (static_cast<int32_t>(millis() - deadline) < 0) {
       if (isAborted(shouldAbort)) return false;
-      while (c.available() > 0) {
-        const int ch = c.read();
-        if (ch < 0) break;
-        if (ch == '\n') {
+      if (_rxPos < _rxLen) {
+        const uint8_t* start = _rxBuf + _rxPos;
+        const size_t avail = _rxLen - _rxPos;
+        const auto* nl = static_cast<const uint8_t*>(memchr(start, '\n', avail));
+        if (nl) {
+          const size_t chunk = static_cast<size_t>(nl - start);
+          if (line.size() + chunk > MAX_LINE) return false;
+          line.append(reinterpret_cast<const char*>(start), chunk);
+          _rxPos += chunk + 1;
+          if (_rxPos == _rxLen) _rxPos = _rxLen = 0;
           if (!line.empty() && line.back() == '\r') line.pop_back();
           return true;
         }
-        if (line.size() >= MAX_LINE) return false;
-        line += static_cast<char>(ch);
+        if (line.size() + avail > MAX_LINE) return false;
+        line.append(reinterpret_cast<const char*>(start), avail);
+        _rxPos = _rxLen = 0;
+      }
+      const int n = c.read(_rxBuf, sizeof(_rxBuf));
+      if (n > 0) {
+        _rxPos = 0;
+        _rxLen = static_cast<size_t>(n);
+        emptyPolls = 0;
+        continue;
       }
       if (!c.connected() && c.available() == 0) return false;
-      delay(1);
+      if (emptyPolls < 4) {
+        ++emptyPolls;
+        yield();
+      } else {
+        delay(1);
+      }
     }
     return false;
   }
@@ -563,9 +600,9 @@ class SecureHttpClient {
     while (remaining > 0) {
       if (isAborted(shouldAbort)) return false;
       const size_t want = remaining < sizeof(buf) ? remaining : sizeof(buf);
-      const int n = c.read(buf, want);
+      const int n = readBuffered(c, buf, want);
       if (n <= 0) {
-        if (!c.connected() && c.available() == 0) return false;
+        if (!c.connected() && _rxPos == _rxLen && c.available() == 0) return false;
         if (static_cast<int32_t>(millis() - deadline) >= 0) return false;
         if (emptyPolls < 4) {
           ++emptyPolls;
@@ -590,9 +627,9 @@ class SecureHttpClient {
     uint8_t emptyPolls = 0;
     for (;;) {
       if (isAborted(shouldAbort)) return false;
-      const int n = c.read(buf, sizeof(buf));
+      const int n = readBuffered(c, buf, sizeof(buf));
       if (n <= 0) {
-        if (!c.connected() && c.available() == 0) return true;
+        if (!c.connected() && _rxPos == _rxLen && c.available() == 0) return true;
         if (static_cast<int32_t>(millis() - deadline) >= 0) return false;
         if (emptyPolls < 4) {
           ++emptyPolls;
@@ -635,7 +672,13 @@ class SecureHttpClient {
   // connection mid-stream; 2 KB removed the stall. Stack-allocated in the
   // body readers, so kept modest.
   static constexpr size_t READ_CHUNK = 2048;
+  static constexpr size_t RX_BUF_SIZE = 512;
   static constexpr size_t MAX_LINE = 4096;  // header / chunk-size line cap
+
+  // Buffered socket RX state (eliminates 1-byte reads in readLine / readChunked).
+  uint8_t _rxBuf[RX_BUF_SIZE];
+  size_t _rxPos = 0;
+  size_t _rxLen = 0;
 
   // Kept-alive connection state. _conn points at _secure or _plain while a
   // connection is held open, and null otherwise.

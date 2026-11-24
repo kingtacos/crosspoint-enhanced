@@ -5,6 +5,7 @@
 #include <GfxRenderer.h>
 #include <HalStorage.h>
 #include <I18n.h>
+#include <InflateStream.h>
 #include <LibraryBuilder.h>
 #include <Logging.h>
 #include <SecureHttpClient.h>
@@ -898,8 +899,33 @@ bool OpenLibraryActivity::fetchOpenLibraryStream(const std::string& url,
   WifiPowerSaveGuard psGuard;
   if (!olHttp.begin(url)) return false;
   olHttp.addHeader("Accept", "application/json");
-  const int status = olHttp.GET(onData);
-  return status >= 200 && status < 300;
+  GzipPushStream gzip;
+  const bool canGzip = gzip.init();
+  if (canGzip) {
+    olHttp.addHeader("Accept-Encoding", "gzip");
+  }
+  bool checkedEncoding = false;
+  bool isGzip = false;
+  bool gzipErr = false;
+  const int status = olHttp.GET([&](const uint8_t* data, const size_t len) {
+    if (!checkedEncoding) {
+      checkedEncoding = true;
+      const std::string* enc = olHttp.getUniqueHeader("content-encoding");
+      isGzip = canGzip && enc != nullptr && enc->find("gzip") != std::string::npos;
+    }
+    if (!isGzip) {
+      return onData(data, len);
+    }
+    if (gzipErr) return true;  // drain remaining bytes to preserve HTTP/1.1 keep-alive
+    auto emit = [](void* ctx, const uint8_t* out, size_t outLen) -> bool {
+      return (*static_cast<const freeink::SecureHttpClient::DataCallback*>(ctx))(out, outLen);
+    };
+    if (!gzip.push(data, len, emit, const_cast<freeink::SecureHttpClient::DataCallback*>(&onData))) {
+      gzipErr = true;
+    }
+    return true;
+  });
+  return status >= 200 && status < 300 && !gzipErr;
 }
 
 std::string OpenLibraryActivity::fetchWorkSynopsis(const std::string& workKey) {
@@ -921,8 +947,11 @@ std::string OpenLibraryActivity::fetchWorkSynopsis(const std::string& workKey) {
   StreamingJsonParser parser(cb);
 
   fetchOpenLibraryStream(url, [&parser, &ctx](const uint8_t* data, const size_t len) {
-    parser.feed(reinterpret_cast<const char*>(data), len);
-    return !parser.hasError() && !ctx.done;
+    if (!ctx.done && !parser.hasError()) {
+      parser.feed(reinterpret_cast<const char*>(data), len);
+    }
+    // Always return true so the small response drains cleanly and keeps HTTP/1.1 keep-alive warm.
+    return true;
   });
   return ctx.description;
 }
@@ -1207,9 +1236,11 @@ void OpenLibraryActivity::fetchOpenLibraryList(const std::string& title, const s
   StreamingJsonParser parser(cb);
 
   const bool ok = fetchOpenLibraryStream(url, [&parser, &ctx](const uint8_t* data, const size_t len) {
-    parser.feed(reinterpret_cast<const char*>(data), len);
-    // Early-abort stream as soon as MAX_BOOKS have been parsed.
-    return !parser.hasError() && !ctx.done;
+    if (!ctx.done && !parser.hasError()) {
+      parser.feed(reinterpret_cast<const char*>(data), len);
+    }
+    // Drain the remaining tail of limit=15 responses so HTTP/1.1 keep-alive stays open.
+    return true;
   });
 
   RenderLock lock;

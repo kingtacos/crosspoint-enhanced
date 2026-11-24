@@ -178,3 +178,165 @@ bool InflateStream::read(uint8_t* dest, const size_t len) {
   }
   return true;
 }
+
+GzipPushStream::~GzipPushStream() { deinit(); }
+
+bool GzipPushStream::init() {
+  deinit();
+  const size_t needed = STATE_ALIGNED + WINDOW_SIZE;
+  arenaBase = buildscratch::claim(needed);
+  if (arenaBase) {
+    state = reinterpret_cast<tinfl_decompressor*>(arenaBase);
+    window = arenaBase + STATE_ALIGNED;
+  } else {
+    state = static_cast<tinfl_decompressor*>(malloc(sizeof(tinfl_decompressor)));
+    if (!state) return false;
+    window = static_cast<uint8_t*>(malloc(WINDOW_SIZE));
+    if (!window) {
+      free(state);
+      state = nullptr;
+      return false;
+    }
+  }
+  tinfl_init(state);
+  windowPos = 0;
+  phase = Phase::Header;
+  hdrPos = 0;
+  flg = 0;
+  extraRem = 0;
+  extraLenBytes = 0;
+  hcrcRem = 0;
+  return true;
+}
+
+void GzipPushStream::deinit() {
+  if (arenaBase) {
+    buildscratch::release(arenaBase);
+    arenaBase = nullptr;
+  } else {
+    free(window);
+    free(state);
+  }
+  window = nullptr;
+  state = nullptr;
+  windowPos = 0;
+  phase = Phase::Header;
+}
+
+bool GzipPushStream::push(const uint8_t* data, size_t len, EmitFn emit, void* ctx) {
+  if (!state || !window) return false;
+  size_t pos = 0;
+
+  auto advanceHeaderPhase = [&]() {
+    if (phase == Phase::Header) {
+      if (flg & 0x04) {
+        phase = Phase::ExtraLen;
+        extraLenBytes = 0;
+        extraRem = 0;
+        return;
+      }
+      phase = Phase::ExtraData;
+    }
+    if (phase == Phase::ExtraData) {
+      if (flg & 0x08) {
+        phase = Phase::Name;
+        return;
+      }
+      phase = Phase::Name;
+    }
+    if (phase == Phase::Name && !(flg & 0x08)) {
+      if (flg & 0x10) {
+        phase = Phase::Comment;
+        return;
+      }
+      phase = Phase::Comment;
+    }
+    if (phase == Phase::Comment && !(flg & 0x10)) {
+      if (flg & 0x02) {
+        phase = Phase::HeaderCrc;
+        hcrcRem = 2;
+        return;
+      }
+      phase = Phase::Body;
+    }
+  };
+
+  while (pos < len && phase != Phase::Body && phase != Phase::Done) {
+    const uint8_t b = data[pos++];
+    switch (phase) {
+      case Phase::Header:
+        if (hdrPos == 0 && b != 0x1f) return false;
+        if (hdrPos == 1 && b != 0x8b) return false;
+        if (hdrPos == 2 && b != 0x08) return false;  // deflate only
+        if (hdrPos == 3) flg = b;
+        if (++hdrPos == 10) advanceHeaderPhase();
+        break;
+      case Phase::ExtraLen:
+        if (extraLenBytes == 0) {
+          extraRem = b;
+          extraLenBytes = 1;
+        } else {
+          extraRem |= static_cast<uint16_t>(b) << 8;
+          phase = (extraRem > 0) ? Phase::ExtraData : Phase::Name;
+          if (phase == Phase::Name && !(flg & 0x08)) advanceHeaderPhase();
+        }
+        break;
+      case Phase::ExtraData:
+        if (--extraRem == 0) {
+          phase = (flg & 0x08) ? Phase::Name : Phase::Comment;
+          if (phase == Phase::Comment && !(flg & 0x10)) advanceHeaderPhase();
+        }
+        break;
+      case Phase::Name:
+        if (b == 0) {
+          phase = (flg & 0x10) ? Phase::Comment : ((flg & 0x02) ? Phase::HeaderCrc : Phase::Body);
+          if (phase == Phase::HeaderCrc) hcrcRem = 2;
+        }
+        break;
+      case Phase::Comment:
+        if (b == 0) {
+          phase = (flg & 0x02) ? Phase::HeaderCrc : Phase::Body;
+          if (phase == Phase::HeaderCrc) hcrcRem = 2;
+        }
+        break;
+      case Phase::HeaderCrc:
+        if (--hcrcRem == 0) phase = Phase::Body;
+        break;
+      default:
+        break;
+    }
+  }
+
+  if (phase == Phase::Done || pos >= len) return true;
+
+  const uint8_t* inPtr = data + pos;
+  size_t inAvail = len - pos;
+  while (inAvail > 0 && phase == Phase::Body) {
+    size_t inBytes = inAvail;
+    size_t outBytes = WINDOW_SIZE - windowPos;
+    const tinfl_status status =
+        tinfl_decompress(state, inPtr, &inBytes, window, window + windowPos, &outBytes, TINFL_FLAG_HAS_MORE_INPUT);
+    if (outBytes > 0) {
+      if (emit && !emit(ctx, window + windowPos, outBytes)) return false;
+      windowPos += outBytes;
+      if (windowPos == WINDOW_SIZE) windowPos = 0;
+    }
+    inPtr += inBytes;
+    inAvail -= inBytes;
+
+    if (status == TINFL_STATUS_DONE) {
+      phase = Phase::Done;
+      return true;
+    }
+    if (status < TINFL_STATUS_DONE) {
+      return false;
+    }
+    if (status == TINFL_STATUS_NEEDS_MORE_INPUT && inAvail == 0) {
+      return true;
+    }
+    if (inBytes == 0 && outBytes == 0) {
+      return false;  // safeguard against stall
+    }
+  }
+  return true;
+}
