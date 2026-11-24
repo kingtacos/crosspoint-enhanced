@@ -78,8 +78,12 @@ class KeyboardEntryActivity : public Activity {
   bool upLongHandled = false;
   bool downHeld = false;
   bool downLongHandled = false;
+  bool leftHeld = false;
+  bool leftLongHandled = false;
+  unsigned long leftLastRepeatMs = 0;
   bool rightHeld = false;
   bool rightLongHandled = false;
+  unsigned long rightLastRepeatMs = 0;
   size_t savedCursorPos = 0;
   size_t rightStartCursorPos = 0;
 
@@ -143,6 +147,8 @@ class KeyboardEntryActivity : public Activity {
   freeink::ui::Rect keyboardRect() const;
 
   static constexpr uint16_t LONG_PRESS_MS = 500;
+  static constexpr uint16_t LR_ROW_HOLD_MS = 300;
+  static constexpr uint16_t LR_ROW_REPEAT_MS = 220;
   static constexpr uint16_t DEL_LONG_PRESS_MS = 1500;
   static constexpr uint16_t TOUCH_LONG_PRESS_MS = 350;
   static constexpr uint16_t TOUCH_DEL_LONG_PRESS_MS = 900;

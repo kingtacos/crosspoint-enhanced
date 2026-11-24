@@ -157,8 +157,12 @@ void KeyboardEntryActivity::onEnter() {
   lastRenderedTextHash = 0;
   lastRenderedCursorPos = 0;
   lastRenderedCursorMode = false;
+  leftHeld = false;
+  leftLongHandled = false;
+  leftLastRepeatMs = 0;
   rightHeld = false;
   rightLongHandled = false;
+  rightLastRepeatMs = 0;
   savedCursorPos = 0;
   rightStartCursorPos = 0;
   touchRouter.reset();
@@ -675,11 +679,26 @@ void KeyboardEntryActivity::loop() {
     downLongHandled = false;
   }
 
-  buttonNavigator.onPressAndContinuous({MappedInputManager::Button::Left}, [this] {
-    if (cursorMode) return;
-    moveSelectionCol(-1);
-    requestUpdate();
-  });
+  if (!cursorMode && mappedInput.wasPressed(MappedInputManager::Button::Left)) {
+    leftHeld = true;
+    leftLongHandled = false;
+    leftLastRepeatMs = 0;
+  }
+
+  if (leftHeld && !cursorMode && mappedInput.isPressed(MappedInputManager::Button::Left)) {
+    const unsigned long heldMs = mappedInput.getHeldTime();
+    const unsigned long now = millis();
+    if (!leftLongHandled && heldMs >= LR_ROW_HOLD_MS) {
+      moveSelectionRow(-1);
+      leftLongHandled = true;
+      leftLastRepeatMs = now;
+      requestUpdate();
+    } else if (leftLongHandled && (now - leftLastRepeatMs) >= LR_ROW_REPEAT_MS) {
+      moveSelectionRow(-1);
+      leftLastRepeatMs = now;
+      requestUpdate();
+    }
+  }
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Left)) {
     if (cursorMode) {
@@ -691,43 +710,69 @@ void KeyboardEntryActivity::loop() {
         cursorPos = utf8Prev(text, cursorPos);
         requestUpdate();
       }
+    } else if (leftHeld && !leftLongHandled) {
+      moveSelectionCol(-1);
+      requestUpdate();
     }
+    leftHeld = false;
+    leftLongHandled = false;
   }
 
   if (mappedInput.wasPressed(MappedInputManager::Button::Right)) {
-    if (cursorMode && inputType == InputType::Password && !togglePos) {
+    if (cursorMode) {
+      if (inputType == InputType::Password && !togglePos) {
+        rightHeld = true;
+        rightLongHandled = false;
+        rightStartCursorPos = cursorPos;
+      }
+    } else {
       rightHeld = true;
       rightLongHandled = false;
-      rightStartCursorPos = cursorPos;
+      rightLastRepeatMs = 0;
     }
   }
 
-  buttonNavigator.onPressAndContinuous({MappedInputManager::Button::Right}, [this] {
-    if (cursorMode) return;
-    moveSelectionCol(1);
-    requestUpdate();
-  });
-
-  if (rightHeld && !rightLongHandled && mappedInput.isPressed(MappedInputManager::Button::Right) &&
-      mappedInput.getHeldTime() > LONG_PRESS_MS) {
-    if (cursorMode && inputType == InputType::Password && !togglePos) {
-      savedCursorPos = rightStartCursorPos;
-      togglePos = true;
-      rightLongHandled = true;
-      requestUpdate();
+  if (rightHeld && mappedInput.isPressed(MappedInputManager::Button::Right)) {
+    if (cursorMode) {
+      if (!rightLongHandled && mappedInput.getHeldTime() > LONG_PRESS_MS && inputType == InputType::Password &&
+          !togglePos) {
+        savedCursorPos = rightStartCursorPos;
+        togglePos = true;
+        rightLongHandled = true;
+        requestUpdate();
+      }
+    } else {
+      const unsigned long heldMs = mappedInput.getHeldTime();
+      const unsigned long now = millis();
+      if (!rightLongHandled && heldMs >= LR_ROW_HOLD_MS) {
+        moveSelectionRow(1);
+        rightLongHandled = true;
+        rightLastRepeatMs = now;
+        requestUpdate();
+      } else if (rightLongHandled && (now - rightLastRepeatMs) >= LR_ROW_REPEAT_MS) {
+        moveSelectionRow(1);
+        rightLastRepeatMs = now;
+        requestUpdate();
+      }
     }
   }
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Right)) {
-    if (cursorMode && inputType == InputType::Password) {
-      rightHeld = false;
-      rightLongHandled = false;
+    if (cursorMode) {
+      if (inputType == InputType::Password) {
+        rightHeld = false;
+        rightLongHandled = false;
+      }
+      if (!togglePos && cursorPos < text.length()) {
+        cursorPos = utf8Next(text, cursorPos);
+        requestUpdate();
+      }
+      return;
     }
-    if (cursorMode && !togglePos && cursorPos < text.length()) {
-      cursorPos = utf8Next(text, cursorPos);
+    if (rightHeld && !rightLongHandled) {
+      moveSelectionCol(1);
       requestUpdate();
     }
-    if (cursorMode) return;
     rightHeld = false;
     rightLongHandled = false;
   }
