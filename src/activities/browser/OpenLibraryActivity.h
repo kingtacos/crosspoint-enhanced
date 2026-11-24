@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "activities/CatalogActivity.h"
+#include "util/FlashBookIndex.h"
 
 /**
  * Standalone book browser & EPUB downloader for the Xteink X4 (no Mac needed).
@@ -20,6 +21,7 @@ class OpenLibraryActivity final : public CatalogActivity {
     std::string year;
     std::string workKey;
     std::string subtitle;
+    std::string libgenMd5;  // Pre-computed from FlashBookIndex (skips libgen/index.php)
   };
 
   OpenLibraryActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
@@ -49,8 +51,10 @@ class OpenLibraryActivity final : public CatalogActivity {
   std::string moreByAuthorLabel;
   int selectedBookIndex = -1;
   bool mirrorsFromCache = false;
+  bool hasOnlineSearchRow = false;
   uint8_t shelfFetchedMask = 0;
   int currentShelfIndex = -1;
+  FlashBookIndex flashIndex;
 
   // --- CatalogActivity / UiListActivity contract -----------------------------
   int listCount() const override { return state == State::BROWSING ? static_cast<int>(rowItems.size()) : 0; }

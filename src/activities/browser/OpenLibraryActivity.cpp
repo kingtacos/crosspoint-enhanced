@@ -489,6 +489,11 @@ struct LibgenRowMatch {
 
 void OpenLibraryActivity::onEnter() {
   CatalogActivity::onEnter();
+  // Proactively free SD-font glyph caches so Wi-Fi/TLS have maximum SRAM up front.
+  if (auto* fcm = renderer.getFontCacheManager()) {
+    fcm->releaseSdFontCaches();
+  }
+  flashIndex.mount();
   // Kick off saved Wi-Fi in the background and show the shelves menu immediately
   // (0 ms perceived wait while browsing shelves or typing a search query).
   startSavedWifiAsync();
@@ -498,6 +503,7 @@ void OpenLibraryActivity::onEnter() {
 
 void OpenLibraryActivity::onExit() {
   releaseBooks();
+  flashIndex.unmount();
   CatalogActivity::onExit();
 }
 
@@ -589,7 +595,7 @@ void OpenLibraryActivity::rebuildDetailRows() {
 
 void OpenLibraryActivity::rebuildBookRows() {
   rowItems.clear();
-  rowItems.reserve(books.size());
+  rowItems.reserve(books.size() + (hasOnlineSearchRow ? 1 : 0));
   savedRows.assign(books.size(), 0);
   for (size_t i = 0; i < books.size(); ++i) {
     const auto& b = books[i];
@@ -599,14 +605,24 @@ void OpenLibraryActivity::rebuildBookRows() {
     if (Storage.exists(bookPath(b).c_str())) {
       savedRows[i] = 1;
       item.value = tr(STR_OPDS_SAVED);
+    } else if (!b.libgenMd5.empty()) {
+      item.value = "Fast";
     }
     item.actionValue = static_cast<int16_t>(i);
     rowItems.push_back(item);
+  }
+  if (hasOnlineSearchRow) {
+    fui::ListItem onlineItem;
+    onlineItem.label = "Search online (Open Library)";
+    onlineItem.value = ">";
+    onlineItem.actionValue = static_cast<int16_t>(books.size());
+    rowItems.push_back(onlineItem);
   }
 }
 
 void OpenLibraryActivity::releaseBooks() {
   closeRouting();
+  hasOnlineSearchRow = false;
   rowItems.clear();
   savedRows.clear();
   books.clear();
@@ -928,6 +944,14 @@ void OpenLibraryActivity::activateIndex(const int index) {
     return;
   }
 
+  if (hasOnlineSearchRow && index == static_cast<int>(books.size())) {
+    hasOnlineSearchRow = false;
+    std::string url = "http://openlibrary.org/search.json?q=" + urlEncode(searchQuery) +
+                      "&limit=15&fields=title,author_name,first_publish_year,key";
+    fetchOpenLibraryList("\"" + searchQuery + "\"", url);
+    return;
+  }
+
   if (index >= static_cast<int>(books.size())) return;
   if (isSavedRow(index)) {
     std::string path = bookPath(books[index]);
@@ -949,6 +973,45 @@ void OpenLibraryActivity::performSearch(const std::string& query) {
   searchQuery = query;
   recordRecentSearch(query);
   currentShelfIndex = -1;
+
+  // Try the zero-RAM memory-mapped flash index first (~5-15 ms, completely offline!).
+  if (flashIndex.isMounted()) {
+    auto hits = flashIndex.search(query, MAX_BOOKS);
+    if (!hits.empty()) {
+      std::vector<Book> found;
+      found.reserve(hits.size());
+      for (auto& h : hits) {
+        Book b;
+        b.title = std::move(h.title);
+        b.author = std::move(h.author);
+        b.year = std::move(h.year);
+        b.libgenMd5 = std::move(h.md5Hex);
+        b.subtitle = b.author;
+        if (!b.year.empty()) {
+          if (!b.subtitle.empty()) b.subtitle += " · ";
+          b.subtitle += b.year;
+        }
+        found.push_back(std::move(b));
+      }
+      {
+        RenderLock lock;
+        releaseBooks();
+        view = View::BOOKS;
+        currentTitle = "\"" + query + "\"";
+        currentUrl = "http://openlibrary.org/search.json?q=" + urlEncode(query) +
+                     "&limit=15&fields=title,author_name,first_publish_year,key";
+        hasOnlineSearchRow = true;
+        books = std::move(found);
+        rebuildBookRows();
+        state = State::BROWSING;
+      }
+      nav.reset();
+      requestUpdate();
+      return;
+    }
+  }
+
+  hasOnlineSearchRow = false;
   // Plain HTTP (~300ms, zero TLS handshake) + minimal fields (~1.3 KB total).
   std::string url = "http://openlibrary.org/search.json?q=" + urlEncode(query) +
                     "&limit=15&fields=title,author_name,first_publish_year,key";
@@ -1223,62 +1286,67 @@ std::string OpenLibraryActivity::resolveLibgenDownloadUrl(const Book& book) {
       http.setFollowRedirects(0);
       http.setUserAgent(LIBGEN_UA);
 
-      // Step 1: Search LibGen for an English EPUB (drains after strong match
-      // so the keep-alive TLS socket stays open for steps 2 & 3).
-      const std::string searchUrl = mirror + "/index.php?req=" + urlEncode(query) +
-                                    "&columns%5B%5D=t&columns%5B%5D=a"
-                                    "&objects%5B%5D=f&topics%5B%5D=l&topics%5B%5D=f&res=25&filesuns=all";
-      if (!http.begin(searchUrl)) continue;
-
-      LibgenRowMatch matcher;
-      matcher.titleWords = tokenizeWords(book.title);
-      const auto authorWords = tokenizeWords(book.author);
-      if (!authorWords.empty()) matcher.authorSurname = authorWords.back();
-
       std::string buf;
       buf.reserve(4096);
-      bool inTable = false;
+      std::string targetMd5 = book.libgenMd5;
 
-      const int searchStatus = http.GET([&](const uint8_t* data, const size_t len) {
-        if (matcher.hasStrongMatch()) return true;  // drain quickly, keep TLS socket alive
-        buf.append(reinterpret_cast<const char*>(data), len);
-        if (!inTable) {
-          const size_t tpos = buf.find("tablelibgen");
-          if (tpos == std::string::npos) {
-            if (buf.size() > 64) buf.erase(0, buf.size() - 64);
-            return true;
-          }
-          buf.erase(0, tpos);
-          inTable = true;
-        }
-        while (true) {
-          const size_t trStart = buf.find("<tr");
-          if (trStart == std::string::npos) {
-            if (buf.size() > 16) buf.erase(0, buf.size() - 16);
-            break;
-          }
-          const size_t trEnd = buf.find("</tr>", trStart);
-          if (trEnd == std::string::npos) {
-            if (trStart > 0) buf.erase(0, trStart);
-            if (buf.size() > 8192) buf.clear();
-            break;
-          }
-          matcher.evaluateRow(buf.substr(trStart, trEnd - trStart + 5));
-          buf.erase(0, trEnd + 5);
-          if (matcher.hasStrongMatch()) {
-            buf.clear();
-            break;
-          }
-        }
-        return true;
-      });
+      // Step 1: Search LibGen only if we don't already have a pre-computed MD5
+      // from FlashBookIndex (skipping index.php saves ~1.5-2s!).
+      if (targetMd5.empty()) {
+        const std::string searchUrl = mirror + "/index.php?req=" + urlEncode(query) +
+                                      "&columns%5B%5D=t&columns%5B%5D=a"
+                                      "&objects%5B%5D=f&topics%5B%5D=l&topics%5B%5D=f&res=25&filesuns=all";
+        if (!http.begin(searchUrl)) continue;
 
-      if (searchStatus == 200) anyMirrorResponded = true;
-      if (searchStatus != 200) continue;       // mirror unreachable; try next
-      if (matcher.bestMd5.empty()) return {};  // mirror worked; book not on LibGen
+        LibgenRowMatch matcher;
+        matcher.titleWords = tokenizeWords(book.title);
+        const auto authorWords = tokenizeWords(book.author);
+        if (!authorWords.empty()) matcher.authorSurname = authorWords.back();
+
+        bool inTable = false;
+
+        const int searchStatus = http.GET([&](const uint8_t* data, const size_t len) {
+          if (matcher.hasStrongMatch()) return true;  // drain quickly, keep TLS socket alive
+          buf.append(reinterpret_cast<const char*>(data), len);
+          if (!inTable) {
+            const size_t tpos = buf.find("tablelibgen");
+            if (tpos == std::string::npos) {
+              if (buf.size() > 64) buf.erase(0, buf.size() - 64);
+              return true;
+            }
+            buf.erase(0, tpos);
+            inTable = true;
+          }
+          while (true) {
+            const size_t trStart = buf.find("<tr");
+            if (trStart == std::string::npos) {
+              if (buf.size() > 16) buf.erase(0, buf.size() - 16);
+              break;
+            }
+            const size_t trEnd = buf.find("</tr>", trStart);
+            if (trEnd == std::string::npos) {
+              if (trStart > 0) buf.erase(0, trStart);
+              if (buf.size() > 8192) buf.clear();
+              break;
+            }
+            matcher.evaluateRow(buf.substr(trStart, trEnd - trStart + 5));
+            buf.erase(0, trEnd + 5);
+            if (matcher.hasStrongMatch()) {
+              buf.clear();
+              break;
+            }
+          }
+          return true;
+        });
+
+        if (searchStatus == 200) anyMirrorResponded = true;
+        if (searchStatus != 200) continue;       // mirror unreachable; try next
+        if (matcher.bestMd5.empty()) return {};  // mirror worked; book not on LibGen
+        targetMd5 = matcher.bestMd5;
+      }
 
       // Step 2: Fetch ads.php on the ALREADY-OPEN TLS connection (0 ms handshake).
-      const std::string adsUrl = mirror + "/ads.php?md5=" + matcher.bestMd5;
+      const std::string adsUrl = mirror + "/ads.php?md5=" + targetMd5;
       if (!http.begin(adsUrl)) continue;
 
       buf.clear();
