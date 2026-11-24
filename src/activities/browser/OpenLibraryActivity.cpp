@@ -1415,12 +1415,11 @@ void OpenLibraryActivity::downloadBook(Book book) {
   olHttp.end();
   const std::string filename = downloadDestination(book);
   // Set prepareLine BEFORE beginDownload() so beginDownload's single
-  // requestUpdate(true) renders it in one pass (saves a redundant ~500ms e-ink
-  // refresh and stays accurate while the 48 KB framebuffer is lent to SD I/O).
+  // requestUpdate(true) renders it in one pass while LibGen resolves.
   {
     RenderLock lock;
     releaseBooks();
-    prepareLine = "Downloading EPUB...";
+    prepareLine = "Finding EPUB on LibGen...";
   }
   beginDownload(book.title);
 
@@ -1454,22 +1453,17 @@ void OpenLibraryActivity::downloadBook(Book book) {
 
   // Prefer plain HTTP for the CDN bulk EPUB transfer: skips a second TLS 1.3
   // handshake and wolfSSL software decryption (~4-5x faster on ESP32-C3).
-  // Lend the 48 KB framebuffer to HttpDownloader via buildscratch so it writes
-  // contiguous 48 KB multi-sector blocks to SD with zero extra heap allocation
-  // and zero mid-download e-ink refresh stalls.
+  // Keep the framebuffer live so CatalogActivity renders the real-time progress bar.
   const unsigned long xferStartMs = millis();
   HttpDownloader::DownloadError result = HttpDownloader::HTTP_ERROR;
-  {
-    GfxRenderer::FrameBufferLoan fbLoan(renderer);
-    if (downloadUrl.rfind("https://", 0) == 0 && downloadUrl.find("libgen.") == std::string::npos) {
-      const std::string httpUrl = "http://" + downloadUrl.substr(8);
-      result = downloadFile(httpUrl, filename);
-      if (result == HttpDownloader::HTTP_ERROR) {
-        result = downloadFile(downloadUrl, filename);
-      }
-    } else {
+  if (downloadUrl.rfind("https://", 0) == 0 && downloadUrl.find("libgen.") == std::string::npos) {
+    const std::string httpUrl = "http://" + downloadUrl.substr(8);
+    result = downloadFile(httpUrl, filename);
+    if (result == HttpDownloader::HTTP_ERROR) {
       result = downloadFile(downloadUrl, filename);
     }
+  } else {
+    result = downloadFile(downloadUrl, filename);
   }
   const unsigned long xferMs = millis() - xferStartMs;
 

@@ -263,13 +263,8 @@ void CatalogActivity::onDownloadProgress(const size_t downloaded, const size_t t
     return;
   }
   const int percent = total > 0 ? static_cast<int>(static_cast<uint64_t>(downloaded) * 100 / total) : 0;
-  // Small EPUBs (< 1 MB) finish in ~1s over plain HTTP; skip intermediate
-  // blocking e-ink refreshes so the display never stalls the transfer.
-  if (total > 0 && total < 1024 * 1024 && percent > 0 && percent < 100) {
-    return;
-  }
-  if (percent >= 100 || lastRenderedPercent < 0 || percent >= lastRenderedPercent + 25 ||
-      now - lastProgressUpdateMs >= 5000) {
+  if (percent >= 100 || lastRenderedPercent < 0 || percent >= lastRenderedPercent + 20 ||
+      now - lastProgressUpdateMs >= 1000) {
     lastRenderedPercent = percent;
     lastProgressUpdateMs = now;
     requestUpdate(true);

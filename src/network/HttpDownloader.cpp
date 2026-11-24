@@ -282,6 +282,7 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
   // If the caller lent the 48 KB framebuffer via GfxRenderer::FrameBufferLoan,
   // claim it directly via buildscratch (zero heap allocated, 48 KB writes!).
   static constexpr size_t SD_WRITE_BUF_SIZE = 16384;
+  static constexpr size_t SD_WRITE_BUF_LARGE = 32768;
   size_t scratchLen = 0;
   uint8_t* scratchBuf = buildscratch::claim(SD_WRITE_BUF_SIZE, &scratchLen);
   struct ScratchRelease {
@@ -295,7 +296,10 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
   uint8_t* writeBufPtr = scratchBuf;
   size_t writeBufCap = scratchLen;
   if (!writeBufPtr) {
-    heapBuf.resize(SD_WRITE_BUF_SIZE);
+    // Use 32 KB multi-sector SD writes when plenty of heap is free (e.g. plain-HTTP
+    // downloads with our 218 KB boot heap), falling back to 16 KB under TLS.
+    const bool useLarge = url.rfind("http://", 0) == 0 && ESP.getFreeHeap() >= 96000 && ESP.getMaxAllocHeap() >= 48000;
+    heapBuf.resize(useLarge ? SD_WRITE_BUF_LARGE : SD_WRITE_BUF_SIZE);
     writeBufPtr = heapBuf.data();
     writeBufCap = heapBuf.size();
   } else {
