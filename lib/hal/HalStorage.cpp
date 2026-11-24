@@ -208,7 +208,7 @@ bool HalStorage::openFileForRead(const char* moduleName, const char* path, HalFi
   StorageLock lock;  // ensure thread safety for the duration of this function
   FsFile fsFile;
   bool ok = SDCard.openFileForRead(moduleName, path, fsFile);
-  file = HalFile(std::make_unique<HalFile::Impl>(std::move(fsFile)));
+  file = ok ? HalFile(std::make_unique<HalFile::Impl>(std::move(fsFile))) : HalFile();
   return ok;
 }
 
@@ -224,7 +224,7 @@ bool HalStorage::openFileForWrite(const char* moduleName, const char* path, HalF
   StorageLock lock;  // ensure thread safety for the duration of this function
   FsFile fsFile;
   bool ok = SDCard.openFileForWrite(moduleName, path, fsFile);
-  file = HalFile(std::make_unique<HalFile::Impl>(std::move(fsFile)));
+  file = ok ? HalFile(std::make_unique<HalFile::Impl>(std::move(fsFile))) : HalFile();
   return ok;
 }
 

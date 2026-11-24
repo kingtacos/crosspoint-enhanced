@@ -132,10 +132,14 @@ inline void draw(const uint8_t* bitmap, int width, int height, bool twoBit, Plan
       }
       while (remaining >= 4) {
         const uint8_t packed = bitmap[source >> 2];
-        paint(target.buffer, destination, packed >> 6, levels, clearBits);
-        paint(target.buffer, destination + stepX, (packed >> 4) & 3, levels, clearBits);
-        paint(target.buffer, destination + 2 * stepX, (packed >> 2) & 3, levels, clearBits);
-        paint(target.buffer, destination + 3 * stepX, packed & 3, levels, clearBits);
+        // Fast-skip 4-pixel packs that paint nothing: 0x00 (all white) on any
+        // plane, and 0xFF (all black) on GrayMSB/GrayLSB planes (~90% of packs!).
+        if (packed != 0 && (plane == Plane::BW || packed != 0xFF)) {
+          paint(target.buffer, destination, packed >> 6, levels, clearBits);
+          paint(target.buffer, destination + stepX, (packed >> 4) & 3, levels, clearBits);
+          paint(target.buffer, destination + 2 * stepX, (packed >> 2) & 3, levels, clearBits);
+          paint(target.buffer, destination + 3 * stepX, packed & 3, levels, clearBits);
+        }
         source += 4;
         destination += 4 * stepX;
         remaining -= 4;

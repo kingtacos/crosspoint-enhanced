@@ -32,6 +32,7 @@
 // transport.
 
 #include <Arduino.h>
+#include <Network.h>
 #include <WiFiClient.h>
 #include <base64.h>
 
@@ -467,7 +468,8 @@ class SecureHttpClient {
     } else {
       _plain.setTimeout(_timeoutMs);
       _plain.setConnectionTimeout(_timeoutMs);
-      if (!hostResolves(_host.c_str()) || !_plain.connect(_host.c_str(), _port)) return false;
+      IPAddress ip;
+      if (!Network.hostByName(_host.c_str(), ip) || !_plain.connect(ip, _port)) return false;
       _conn = &_plain;
       _connHttps = false;
     }

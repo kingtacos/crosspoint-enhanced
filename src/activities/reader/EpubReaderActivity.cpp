@@ -224,6 +224,7 @@ EpubReaderActivity::~EpubReaderActivity() {
   if (radioReleasedForBuild.load()) bleturner::afterPaint();
 
   if (footnoteDepth > 0 && epub) saveLinkStack();
+  flushProgressIfDirty();
 
   nextPageCache_.invalidate(/*freeBuf=*/true);
   nextChapterSection.reset();
@@ -543,6 +544,21 @@ void EpubReaderActivity::prerenderNextPageTick() {
   nextPageCache_.bookmarked = nextBookmarked;
   nextPageCache_.screenMargin = SETTINGS.screenMargin;
   nextPageCache_.page = std::move(p);
+  // Prewarm already ran for nextIdx — skip the redundant 400 ms IDLE_PREWARM pass.
+  idlePrewarmSpine = currentSpineIndex;
+  idlePrewarmPage = section->currentPage;
+}
+
+void EpubReaderActivity::flushProgressIfDirty() {
+  if (!progressDirty || !section || !epub) return;
+  const int estTotal = section->estimatedTotalPages();
+  if (saveProgress(currentSpineIndex, section->currentPage, estTotal)) {
+    lastSavedSpineIndex = currentSpineIndex;
+    lastSavedPage = section->currentPage;
+    lastSavedPageCount = estTotal;
+    progressDirty = false;
+    unsavedTurnCount = 0;
+  }
 }
 
 void EpubReaderActivity::prebuildNextChapterTick() {
@@ -1121,7 +1137,7 @@ void EpubReaderActivity::loop() {
     return;
   }
 
-  constexpr unsigned long kMinManualTurnGapMs = 200;
+  constexpr unsigned long kMinManualTurnGapMs = 60;
   const bool turnGuardActive = RenderLock::peek() || (millis() - lastPageTurnTime) < kMinManualTurnGapMs;
   if (pendingManualTurn != 0 && !turnGuardActive) {
     if (!section) {
@@ -1145,6 +1161,10 @@ void EpubReaderActivity::loop() {
     // Nothing to act on in this frame: build more of the chapter, pre-decode
     // next page's images, pre-render page N+1 into the 48 KB shadow buffer,
     // and pre-index spine+1 when near the end of the chapter.
+    if (progressDirty && millis() - lastRenderCompleteMs >= 6000) {
+      RenderLock lock(RenderLock::Mode::Try);
+      if (lock.ownsLock()) flushProgressIfDirty();
+    }
     backgroundBuildTick();
     predecodeNextPageImageTick();
     prerenderNextPageTick();
@@ -2155,12 +2175,15 @@ void EpubReaderActivity::renderBook() {
     markPageRendered();
   }
 
+  const int estTotal = section->estimatedTotalPages();
   if (currentSpineIndex != lastSavedSpineIndex || section->currentPage != lastSavedPage ||
-      section->pageCount != lastSavedPageCount) {
-    if (saveProgress(currentSpineIndex, section->currentPage, section->estimatedTotalPages())) {
-      lastSavedSpineIndex = currentSpineIndex;
-      lastSavedPage = section->currentPage;
-      lastSavedPageCount = section->estimatedTotalPages();
+      estTotal != lastSavedPageCount) {
+    progressDirty = true;
+    ++unsavedTurnCount;
+    // Save immediately on chapter change or every 5 turns; otherwise coalesce
+    // into the idle flush (6s) or exit/sleep so normal page turns pay 0 ms SD I/O.
+    if (currentSpineIndex != lastSavedSpineIndex || unsavedTurnCount >= 5) {
+      flushProgressIfDirty();
     }
   }
 
@@ -2589,11 +2612,12 @@ void EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
     return;
   }
 
-  size_t chapterClippings = 0;
+  std::vector<size_t> chapterClipIndices;
+  chapterClipIndices.reserve(8);
   for (size_t i = 0; i < CLIPPINGS.clippingCount(); ++i) {
-    if (CLIPPINGS.clippingAt(i)->spineIndex == currentSpineIndex) ++chapterClippings;
+    if (CLIPPINGS.clippingAt(i)->spineIndex == currentSpineIndex) chapterClipIndices.push_back(i);
   }
-  if (!chapterClippings) return;
+  if (chapterClipIndices.empty()) return;
 
   const auto started = millis();
   size_t highlightedWords = 0;
@@ -2601,8 +2625,7 @@ void EpubReaderActivity::drawClippingHighlights(const Page& page, const int font
   const uint32_t layoutSignature =
       readerRenderSpecSignature(SETTINGS.readerRenderSpec(buildViewportWidth, buildViewportHeight));
   const auto isHighlighted = [&](const uint16_t wordIndex, const TextBlock::SourceRange range) {
-    // ponytail: scan at most 256 C3 / 1024 S3 clippings per word; index by chapter if this becomes slow.
-    for (size_t index = 0; index < CLIPPINGS.clippingCount(); ++index) {
+    for (const size_t index : chapterClipIndices) {
       const Clipping& clipping = *CLIPPINGS.clippingAt(index);
       if (clippingContainsWord(clipping, static_cast<uint16_t>(currentSpineIndex), currentPage, section->pageCount,
                                layoutSignature, wordIndex, range.start, range.end))

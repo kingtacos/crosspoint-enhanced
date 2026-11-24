@@ -119,6 +119,7 @@ class CssParser {
     entries_.reset();
     selectorPool_.reset();
     stylePool_.reset();
+    styleHashes_.reset();
     entryCount_ = entryCapacity_ = 0;
     selectorPoolSize_ = selectorPoolCapacity_ = 0;
     styleCount_ = styleCapacity_ = 0;
@@ -208,6 +209,7 @@ class CssParser {
   bool hasCompoundRules_ = false;
   bool hasContextualRules_ = false;
   bool hasFirstLetterRules_ = false;
+  std::unique_ptr<uint32_t[]> styleHashes_;
 
   std::string cachePath;
 

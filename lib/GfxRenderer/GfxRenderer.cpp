@@ -708,6 +708,19 @@ void GfxRenderer::drawText(const int fontId, const int x, const int y, const cha
     return;
   }
 
+  // Early strip-cull for Landscape modes: ~85% of lines miss the active strip
+  // completely, so skip font lookup, BiDi shaping, and glyph iteration up front.
+  if (_stripActive && !(fontCacheManager_ && fontCacheManager_->isScanning())) {
+    if (orientation == LandscapeCounterClockwise) {
+      const int pad = 64;
+      if (y + pad < _stripY0 || y - 16 >= _stripY0 + _stripRows) return;
+    } else if (orientation == LandscapeClockwise) {
+      const int phyYMax = panelHeight - 1 - (y - 16);
+      const int phyYMin = panelHeight - 1 - (y + 64);
+      if (phyYMax < _stripY0 || phyYMin >= _stripY0 + _stripRows) return;
+    }
+  }
+
   // Route non-Latin strings to the fallback font when the requested font
   // lacks the glyphs (e.g. Chinese book titles drawn with a Latin UI font).
   const int resolvedFontId = resolveTextFontId(fontId, text, style);

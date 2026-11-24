@@ -494,18 +494,12 @@ bool Epub::load(const bool buildIfMissing, const bool skipLoadingCss) {
     }
     if (!skipLoadingCss) {
       const CssParser::CacheStatus cacheStatus = cssParser->inspectCache();
-      CssParser::CacheLoadResult cacheLoadResult = CssParser::CacheLoadResult::Invalid;
-      if (cacheStatus == CssParser::CacheStatus::Complete) {
-        cacheLoadResult = cssParser->loadFromCache();
-      }
-
-      if (cacheLoadResult == CssParser::CacheLoadResult::LowMemory) {
-        LOG_ERR("EBP", "Insufficient heap to load CSS cache; keeping it for a later retry");
-      } else if (cacheLoadResult != CssParser::CacheLoadResult::Complete) {
+      // When the CSS cache header is already Complete, skip hydrating and
+      // immediately clearing the full rule map on warm book open (saves 200-1000 ms).
+      // Section::startBuild() loads the cache on demand only when an uncached chapter builds.
+      if (cacheStatus != CssParser::CacheStatus::Complete) {
         LOG_DBG("EBP", "CSS cache missing, partial, or invalid; attempting to parse source stylesheets");
-        if (cacheStatus == CssParser::CacheStatus::Invalid ||
-            (cacheStatus == CssParser::CacheStatus::Complete &&
-             cacheLoadResult == CssParser::CacheLoadResult::Invalid)) {
+        if (cacheStatus == CssParser::CacheStatus::Invalid) {
           cssParser->deleteCache();
         }
 

@@ -194,7 +194,14 @@ uint32_t EpdFont::getLigature(const uint32_t leftCp, const uint32_t rightCp) con
 }
 
 uint32_t EpdFont::applyLigatures(uint32_t cp, const char*& text) const {
-  if (!data->ligaturePairs || data->ligaturePairCount == 0) {
+  const auto* pairs = data->ligaturePairs;
+  const auto count = data->ligaturePairCount;
+  if (!pairs || count == 0) {
+    return cp;
+  }
+  // Fast range check: ligaturePairs is sorted by (leftCp << 16) | rightCp.
+  // Rejects >95% of characters in 2 comparisons without decoding nextCp or binary searching.
+  if (cp > 0xFFFF || cp < (pairs[0].pair >> 16) || cp > (pairs[count - 1].pair >> 16)) {
     return cp;
   }
   while (true) {

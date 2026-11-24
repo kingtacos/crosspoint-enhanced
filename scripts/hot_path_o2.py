@@ -21,14 +21,19 @@ HOT_O2_SEGMENTS = (
     "/SdFat/",
     "/FreeInkUI/",
     "/FreeInkDisplay/",
+    "/FreeInkFont/",
     "/expat/",
     "/MiniBidi/",
+    "/EpubReaderActivity.cpp",
+    "/OpenLibraryActivity.cpp",
+    "/HttpDownloader.cpp",
 )
 
 HOT_O3_SEGMENTS = (
     "/miniz/",
     "/JPEGDEC/",
     "/PNGdec/",
+    "/Arduino-wolfSSL/",
     "/GameBoyActivity.cpp",
 )
 

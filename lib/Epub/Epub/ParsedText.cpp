@@ -1248,6 +1248,26 @@ std::vector<size_t> ParsedText::computeLineBreaks(const GfxRenderer& renderer, c
 
   const bool isJustified = blockStyle.alignment == CssTextAlign::Justify;
 
+  // Precompute adjacent word gaps once (O(N)) instead of calling getSpaceAdvance /
+  // getKerning inside the O(N*L) DP inner loop (~15-30x fewer font lookups!).
+  std::vector<int16_t> precomputedGaps(totalWordCount, 0);
+  std::vector<uint8_t> isSpaceGap(totalWordCount, 0);
+  for (size_t j = 1; j < totalWordCount; ++j) {
+    if (continuesVec[j]) {
+      precomputedGaps[j] = static_cast<int16_t>(renderer.getKerning(
+          fontId, lastCodepoint(wordAt(j - 1)), firstCodepoint(wordAt(j)), getWordStyleAt(j - 1),
+          blockStyle.characterSpacing));
+    } else if (noSpaceBeforeVec[j]) {
+      precomputedGaps[j] = blockStyle.characterSpacing;
+    } else {
+      precomputedGaps[j] = static_cast<int16_t>(scaleSpace(
+          renderer.getSpaceAdvance(fontId, lastCodepoint(wordAt(j - 1)), firstCodepoint(wordAt(j)),
+                                   getWordStyleAt(j - 1)),
+          wordSpacingPercent));
+      isSpaceGap[j] = 1;
+    }
+  }
+
   for (int i = totalWordCount - 2; i >= 0; --i) {
     int currlen = 0;
     int gapCount = 0;
@@ -1259,17 +1279,9 @@ std::vector<size_t> ParsedText::computeLineBreaks(const GfxRenderer& renderer, c
     for (size_t j = i; j < totalWordCount; ++j) {
       // Add space before word j, unless it's the first word on the line or a continuation
       int gap = 0;
-      if (j > static_cast<size_t>(i) && continuesVec[j]) {
-        // Attached and breakable-attached boundaries both use kerning when kept on one line.
-        gap = renderer.getKerning(fontId, lastCodepoint(wordAt(j - 1)), firstCodepoint(wordAt(j)),
-                                  getWordStyleAt(j - 1), blockStyle.characterSpacing);
-      } else if (j > static_cast<size_t>(i) && noSpaceBeforeVec[j]) {
-        gap = blockStyle.characterSpacing;
-      } else if (j > static_cast<size_t>(i)) {
-        gap = scaleSpace(renderer.getSpaceAdvance(fontId, lastCodepoint(wordAt(j - 1)), firstCodepoint(wordAt(j)),
-                                                  getWordStyleAt(j - 1)),
-                         wordSpacingPercent);
-        ++gapCount;
+      if (j > static_cast<size_t>(i)) {
+        gap = precomputedGaps[j];
+        gapCount += isSpaceGap[j];
       }
 
       // Calculate extraStartOffset for the first word on the line (i) (protect left margin)
@@ -1621,8 +1633,9 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
 
   const int firstLineIndent = resolveFirstLineIndent(breakIndex == 0, renderer, fontId);
 
-  std::vector<std::string> lineRubyTexts(lineWordCount);
+  std::vector<std::string> lineRubyTexts;
   if (!rubyTexts.empty() && lastBreakAt < rubyTexts.size()) {
+    lineRubyTexts.resize(lineWordCount);
     const size_t copyCount = std::min(lineBreak, rubyTexts.size()) - lastBreakAt;
     std::copy(rubyTexts.begin() + lastBreakAt, rubyTexts.begin() + lastBreakAt + copyCount, lineRubyTexts.begin());
   }

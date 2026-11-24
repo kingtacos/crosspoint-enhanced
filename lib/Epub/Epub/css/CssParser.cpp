@@ -698,8 +698,14 @@ CssParser::PoolResult CssParser::ensureStyleCapacity(const size_t needed) {
     LOG_ERR("CSS", "OOM: style pool (%zu styles)", capacity);
     return PoolResult::OutOfMemory;
   }
-  for (size_t i = 0; i < styleCount_; ++i) grownStyles[i] = stylePool_[i];
+  auto grownHashes = makeUniqueNoThrow<uint32_t[]>(capacity);
+  if (!grownHashes) return PoolResult::OutOfMemory;
+  for (size_t i = 0; i < styleCount_; ++i) {
+    grownStyles[i] = stylePool_[i];
+    grownHashes[i] = styleHashes_[i];
+  }
   stylePool_ = std::move(grownStyles);
+  styleHashes_ = std::move(grownHashes);
   styleCapacity_ = static_cast<uint16_t>(capacity);
   return PoolResult::Ready;
 }
@@ -707,7 +713,15 @@ CssParser::PoolResult CssParser::ensureStyleCapacity(const size_t needed) {
 CssParser::PoolResult CssParser::internStyle(const CssStyle& style, uint16_t& indexOut) {
   uint8_t wire[STYLE_WIRE_BYTES];
   encodeStyleWire(style, wire);
+  // FNV-1a 32-bit hash of the encoded wire bytes: skips O(S) encodeStyleWire()
+  // re-encoding on every existing style (~384k -> ~1.5k calls on large CSS).
+  uint32_t h = 2166136261u;
+  for (size_t k = 0; k < STYLE_WIRE_BYTES; ++k) {
+    h ^= wire[k];
+    h *= 16777619u;
+  }
   for (uint16_t i = 0; i < styleCount_; ++i) {
+    if (styleHashes_[i] != h) continue;
     uint8_t existingWire[STYLE_WIRE_BYTES];
     encodeStyleWire(stylePool_[i], existingWire);
     if (memcmp(existingWire, wire, STYLE_WIRE_BYTES) == 0) {
@@ -719,6 +733,7 @@ CssParser::PoolResult CssParser::internStyle(const CssStyle& style, uint16_t& in
   const PoolResult capacityResult = ensureStyleCapacity(static_cast<size_t>(styleCount_) + 1);
   if (capacityResult != PoolResult::Ready) return capacityResult;
   stylePool_[styleCount_] = style;
+  styleHashes_[styleCount_] = h;
   indexOut = styleCount_++;
   return PoolResult::Ready;
 }

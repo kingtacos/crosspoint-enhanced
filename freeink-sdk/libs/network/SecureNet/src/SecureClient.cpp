@@ -84,7 +84,8 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
   if (abortRequested()) return 0;
   _transport.setConnectionTimeout(timeoutMs);
   _tcpConnected = false;
-  if (!_transport.connect(host, port)) {
+  IPAddress resolvedIp;
+  if (!Network.hostByName(host, resolvedIp) || !_transport.connect(resolvedIp, port)) {
     if (Serial) Serial.printf("[SecureClient] TCP connect failed (%s): %s:%u\n", label, host, port);
     return 0;
   }
@@ -166,7 +167,7 @@ int SecureClient::connectWithMethod(const char* host, uint16_t port, void* metho
       stop();
       return 0;
     }
-    delay(5);
+    delay(1);
   }
   _connected = true;
   if (Serial) {
@@ -210,7 +211,7 @@ bool SecureClient::abortRequested() {
 int SecureClient::connect(const char* host, uint16_t port) {
   _aborted = false;
   stop();
-  if (abortRequested() || !hostResolves(host)) return 0;
+  if (abortRequested()) return 0;
   // Negotiate the highest mutually supported version rather than pinning TLS 1.3:
   // self-hosted / Let's Encrypt nginx often tops out at TLS 1.2, and a 1.3-only
   // client fails those handshakes outright. v23 still selects 1.3 when the peer

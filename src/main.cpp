@@ -1159,16 +1159,23 @@ void loop() {
     powerManager.setPowerSaving(false);  // Make sure we're at full performance when skipLoopDelay is requested
     yield();                             // Give FreeRTOS a chance to run tasks, but return immediately
   } else {
-    if (millis() - lastActivityTime >= HalPowerManager::IDLE_POWER_SAVING_MS && !pageturner::holdsCpu.load()) {
+    if (gpio.rawInputActive()) {
+      // Button contact closed while waking from 10 MHz idle sleep: ramp back to
+      // 160 MHz immediately and use the short 4 ms debounce poll instead of
+      // re-entering the 10 ms idle slice.
+      powerManager.setPowerSaving(false);
+      delay(4);
+    } else if (millis() - lastActivityTime >= HalPowerManager::IDLE_POWER_SAVING_MS && !pageturner::holdsCpu.load()) {
       // If we've been inactive for a while, increase the delay to save power
       powerManager.setPowerSaving(true);  // Lower CPU frequency after extended inactivity
-      // Sleep in short slices and wake the poll as soon as a button contact closes.
-      // InputManager commits a press only when two consecutive polls agree, so a
-      // press shorter than one 50 ms sleep could land in a single sample and be lost.
+      // Sleep in short 5 ms slices and wake the poll as soon as a button contact closes.
       const unsigned long idleStart = millis();
       while (millis() - idleStart < 50) {
-        delay(10);
-        if (gpio.rawInputActive()) break;
+        delay(5);
+        if (gpio.rawInputActive()) {
+          powerManager.setPowerSaving(false);
+          break;
+        }
       }
     } else {
       // Short active poll interval (4 ms vs 10 ms) cuts 2-sample button debounce lag ~60%

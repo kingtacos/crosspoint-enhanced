@@ -482,7 +482,21 @@ void Ssd1677Driver::refresh(EpdBus& bus, RefreshMode mode, bool turnOff, bool as
   }
   // Board B/W LUT for this mode: load it so the custom-LUT branch below activates
   // it without the OTP reload. Not while a grayscale LUT is already loaded.
-  const unsigned char* fastModeLut = isX4ReaderMode() ? _cfg.readerFastLut : _cfg.fastLut;
+  static const unsigned char lut_x4_game_a2_100hz[110] PROGMEM = {
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0xA8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x54, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x66, 0x66, 0x66, 0x66, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00,
+  };
+  const unsigned char* fastModeLut =
+      isX4GameA2Mode() ? lut_x4_game_a2_100hz : (isX4ReaderMode() ? _cfg.readerFastLut : _cfg.fastLut);
   const unsigned char* modeLut = (mode == RefreshMode::Fast)   ? fastModeLut
                                  : (mode == RefreshMode::Half) ? _cfg.halfLut
                                                                : _cfg.fullLut;
@@ -753,14 +767,17 @@ void Ssd1677Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* p
   // BW/RED baseline instead of assuming BW survived the refresh unchanged.
   // (Async updates always come with a facade-owned prev, so this never runs
   // while a refresh is still in flight.)
-  if ((prev == nullptr || _cfg.blackPulseClean) && !async) {
+  // On FULL/HALF refreshes without blackPulseClean, both BW and RED were already
+  // written with `fb` right before activation — skip the redundant 96 KB rewrite.
+  if ((prev == nullptr || _cfg.blackPulseClean) && !async &&
+      (mode == RefreshMode::Fast || _cfg.blackPulseClean)) {
     setRamArea(bus, 0, 0, _w, _h);
     writeRam(bus, CMD_WRITE_RAM_BW, fb, _bufferSize);
     writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
   }
   if (!async && _pendingPowerOff) {
     _pendingPowerOff = false;
-    powerOffController(bus);
+    powerOffController(bus, 1);
   }
 }
 
@@ -932,11 +949,13 @@ void Ssd1677Driver::setCustomLut(EpdBus& bus, bool enabled, const unsigned char*
     return;
   }
 
-  // First 105 bytes: VS + TP/RP + frame rate.
-  bus.cmd(CMD_WRITE_LUT);
+  // First 105 bytes: VS + TP/RP + frame rate — send in one SPI burst instead of
+  // 105 separate SPI transactions.
+  uint8_t lutBuf[105];
   for (uint16_t i = 0; i < 105; i++) {
-    bus.data(pgm_read_byte(&data[i]));
+    lutBuf[i] = pgm_read_byte(&data[i]);
   }
+  bus.cmdData(CMD_WRITE_LUT, lutBuf, sizeof(lutBuf));
   // When byte 105 (VGH) is non-zero, apply the LUT's voltage/VCOM tail;
   // when 0x00, leave the panel's factory-calibrated OTP voltages & VCOM intact.
   const uint8_t vgh = pgm_read_byte(&data[105]);
@@ -1025,10 +1044,13 @@ static const Ssd1677Config& ssd1677ActiveConfig() {
 
 namespace {
 bool g_x4ReaderMode = false;
+bool g_x4GameA2Mode = false;
 }
 
 void setX4ReaderMode(bool reading) { g_x4ReaderMode = reading; }
 bool isX4ReaderMode() { return g_x4ReaderMode; }
+void setX4GameA2Mode(bool a2) { g_x4GameA2Mode = a2; }
+bool isX4GameA2Mode() { return g_x4GameA2Mode; }
 
 PanelDriver& ssd1677Driver() {
   static Ssd1677Driver instance(ssd1677ActiveConfig());

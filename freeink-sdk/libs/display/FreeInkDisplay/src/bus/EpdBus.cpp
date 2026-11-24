@@ -487,7 +487,7 @@ void EpdBus::sendPlaneFlippedInverted(uint8_t ramCmd, const uint8_t* plane, uint
   // Streams ~plane[i] row-reversed without a host-side copy of the inverted
   // frame (the C3 boards have no RAM to spare for one). Same single CS-low
   // burst contract as sendPlaneFlipped().
-  uint8_t chunk[128];
+  uint8_t chunk[512];
   cmd(ramCmd);
   auto txn = beginTxn();
   for (int y = static_cast<int>(height) - 1; y >= 0; y--) {
@@ -507,7 +507,7 @@ void EpdBus::sendPlaneFlippedInverted(uint8_t ramCmd, const uint8_t* plane, uint
 void EpdBus::fillPlane(uint8_t ramCmd, uint8_t fillByte, uint16_t height, uint16_t widthBytes) {
   // Reusable constant-fill chunk; wide rows are written in multiple bursts so a
   // widthBytes larger than the chunk is streamed in full (no silent truncation).
-  uint8_t chunk[128];
+  uint8_t chunk[512];
   memset(chunk, fillByte, sizeof(chunk));
   cmd(ramCmd);
   auto txn = beginTxn();
