@@ -94,6 +94,8 @@ class UiListActivity : public Activity, protected UiAppHost {
   int lastRenderedListCount = -1;
   int lastRenderedTop = -1;
   int lastRenderedSelected = -1;
+  int16_t lastRenderedSelectedY = -1;
+  int16_t lastRenderedSelectedH = 0;
 
  private:
   static void screenTrampoline(UiScreen& screen, void* user);

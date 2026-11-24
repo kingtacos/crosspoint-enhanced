@@ -781,40 +781,34 @@ void Ssd1677Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t*
   }
 
   const uint16_t windowWidthBytes = w / 8;
-  const uint32_t windowBufferSize = static_cast<uint32_t>(windowWidthBytes) * h;
-
-  std::vector<uint8_t> windowBuffer(windowBufferSize);
-  for (uint16_t row = 0; row < h; row++) {
-    const uint16_t srcY = y + row;
-    const uint32_t srcOffset = static_cast<uint32_t>(srcY) * _wb + (x / 8);
-    const uint32_t dstOffset = static_cast<uint32_t>(row) * windowWidthBytes;
-    memcpy(&windowBuffer[dstOffset], &fb[srcOffset], windowWidthBytes);
-  }
+  const uint16_t xBytes = x / 8;
+  auto writeWindowRam = [&](uint8_t ramCmd, const uint8_t* src) {
+    bus.cmd(ramCmd);
+    auto txn = bus.beginTxn();
+    for (uint16_t row = 0; row < h; row++) {
+      const uint32_t srcOffset = static_cast<uint32_t>(y + row) * _wb + xBytes;
+      txn.writeBytes(src + srcOffset, windowWidthBytes);
+    }
+  };
 
   setRamArea(bus, x, y, w, h);
-  writeRam(bus, CMD_WRITE_RAM_BW, windowBuffer.data(), windowBufferSize);
+  writeWindowRam(CMD_WRITE_RAM_BW, fb);
 
   if (prev != nullptr) {
-    std::vector<uint8_t> previousWindow(windowBufferSize);
-    for (uint16_t row = 0; row < h; row++) {
-      const uint16_t srcY = y + row;
-      const uint32_t srcOffset = static_cast<uint32_t>(srcY) * _wb + (x / 8);
-      const uint32_t dstOffset = static_cast<uint32_t>(row) * windowWidthBytes;
-      memcpy(&previousWindow[dstOffset], &prev[srcOffset], windowWidthBytes);
-    }
-    writeRam(bus, CMD_WRITE_RAM_RED, previousWindow.data(), windowBufferSize);
+    writeWindowRam(CMD_WRITE_RAM_RED, prev);
   }
 
   refresh(bus, RefreshMode::Fast, turnOff);
 
   if (prev == nullptr) {
+    // CMD_WRITE_RAM_BW already holds this window; only sync RED so the next
+    // differential fast refresh compares against the freshly displayed frame.
     setRamArea(bus, x, y, w, h);
-    writeRam(bus, CMD_WRITE_RAM_BW, windowBuffer.data(), windowBufferSize);
-    writeRam(bus, CMD_WRITE_RAM_RED, windowBuffer.data(), windowBufferSize);
+    writeWindowRam(CMD_WRITE_RAM_RED, fb);
   }
   if (_pendingPowerOff) {
     _pendingPowerOff = false;
-    powerOffController(bus);
+    powerOffController(bus, 1);
   }
 }
 

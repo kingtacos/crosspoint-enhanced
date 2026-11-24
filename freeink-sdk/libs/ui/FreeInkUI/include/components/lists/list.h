@@ -211,6 +211,11 @@ struct ListNav {
   // yet). With variable-height rows this is the real page size, unlike the
   // fixed-height visibleRows estimate.
   int drawnRows = 0;
+  // Exact logical Y and height of the selected row drawn in the last list()
+  // pass (-1/0 if not drawn). Lets UiListActivity shrink displayWindow() to
+  // just the old+new selected rows (~6x smaller SPI transfer).
+  int16_t selectedRowY = -1;
+  int16_t selectedRowH = 0;
   // props.count that drawnRows was measured against. A caller that reloads
   // its data (a File Browser folder, a filtered list) keeps the same nav, so
   // a measurement from a different row set must not be trusted as this list's
@@ -616,6 +621,8 @@ void list(Frame<MaxInteractions> &frame, Rect rect, const ListProps &props) {
   int16_t cursorY = rowArea.y;
   uint16_t consumedIndexes = 0; // item AND header indexes laid out from top
   bool selectedDrawn = false;
+  int16_t selectedRowY = -1;
+  int16_t selectedRowH = 0;
   bool previousWasRow = false;
   for (uint16_t i = top; i < props.count; ++i) {
     // Stop before reading the next window entry. The size/layout work below
@@ -697,8 +704,11 @@ void list(Frame<MaxInteractions> &frame, Rect rect, const ListProps &props) {
     }
     if (!partial) {
       ++consumedIndexes;
-      if (props.selectedIndex == static_cast<int16_t>(i))
+      if (props.selectedIndex == static_cast<int16_t>(i)) {
         selectedDrawn = true;
+        selectedRowY = cursorY;
+        selectedRowH = itemH;
+      }
     }
     Rect row{rowArea.x, cursorY, rowArea.width, itemH};
     if (previousWasRow && !hasSectionHeading && props.separatorPaint.kind != PaintKind::None &&
@@ -990,6 +1000,8 @@ void list(Frame<MaxInteractions> &frame, Rect rect, const ListProps &props) {
   }
 
   if (props.nav) {
+    props.nav->selectedRowY = selectedRowY;
+    props.nav->selectedRowH = selectedRowH;
     props.nav->onListRendered(top, consumedIndexes, selectedDrawn);
     if (consumedIndexes > 0)
       props.nav->drawnCount = props.count;

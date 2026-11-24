@@ -76,8 +76,22 @@ void ActivityManager::renderTaskTrampoline(void* param) {
 }
 
 void ActivityManager::renderTaskLoop() {
+  uint32_t lastRenderEndMs = 0;
   while (true) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    // Burst coalescing: if a new update arrived while the previous render was
+    // still in flight (rapid multi-tap), wait 35 ms for any follow-up tap so
+    // 3-4 quick presses collapse into a single crisp jump. Skip if a caller is
+    // synchronously blocked in requestUpdateAndWait().
+    if (lastRenderEndMs != 0 && (millis() - lastRenderEndMs) < 20) {
+      bool hasWaiter = false;
+      taskENTER_CRITICAL(&activityManagerSpinlock);
+      hasWaiter = (waitingTaskHandle != nullptr);
+      taskEXIT_CRITICAL(&activityManagerSpinlock);
+      if (!hasWaiter) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(35));
+      }
+    }
     // Acquire the lock before reading currentActivity to avoid a TOCTOU race
     // where the main task deletes the activity between the null-check and render().
     RenderLock lock;
@@ -90,6 +104,7 @@ void ActivityManager::renderTaskLoop() {
       currentActivity->render(std::move(lock));
       paintedVisit.store(renderingVisit, std::memory_order_release);
     }
+    lastRenderEndMs = millis();
     // Notify any task blocked in requestUpdateAndWait() that the render is done.
     TaskHandle_t waiter = nullptr;
     taskENTER_CRITICAL(&activityManagerSpinlock);

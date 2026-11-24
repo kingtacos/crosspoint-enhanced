@@ -25,6 +25,8 @@ void UiListActivity::onEnter() {
   lastRenderedListCount = -1;
   lastRenderedTop = -1;
   lastRenderedSelected = -1;
+  lastRenderedSelectedY = -1;
+  lastRenderedSelectedH = 0;
   resetUi();
   app.on(ACTION_ROW, &UiListActivity::rowActionTrampoline, this);
 #if FREEINK_CAP_TOUCH
@@ -269,14 +271,27 @@ void UiListActivity::render(RenderLock&&) {
   const bool rowSelectionOnlyMove = count > 0 && count == lastRenderedListCount && curNav.top == lastRenderedTop &&
                                     curNav.selected != lastRenderedSelected && lastRenderedSelected >= 0;
   if (rowSelectionOnlyMove) {
-    const auto& metrics = UITheme::getInstance().getMetrics();
-    const int headerBottom = metrics.topPadding + metrics.headerHeight;
-    renderer.displayWindow(0, headerBottom, renderer.getScreenWidth(),
-                           std::max(0, renderer.getScreenHeight() - headerBottom));
+    if (lastRenderedSelectedY >= 0 && lastRenderedSelectedH > 0 && curNav.selectedRowY >= 0 &&
+        curNav.selectedRowH > 0) {
+      const int winTop = std::max(0, std::min<int>(lastRenderedSelectedY, curNav.selectedRowY) - 4);
+      const int winBot =
+          std::min(renderer.getScreenHeight(),
+                   std::max<int>(lastRenderedSelectedY + lastRenderedSelectedH,
+                                 curNav.selectedRowY + curNav.selectedRowH) +
+                       4);
+      renderer.displayWindow(0, winTop, renderer.getScreenWidth(), std::max(0, winBot - winTop));
+    } else {
+      const auto& metrics = UITheme::getInstance().getMetrics();
+      const int headerBottom = metrics.topPadding + metrics.headerHeight;
+      renderer.displayWindow(0, headerBottom, renderer.getScreenWidth(),
+                             std::max(0, renderer.getScreenHeight() - headerBottom));
+    }
   } else {
     renderer.displayBuffer();
   }
   lastRenderedListCount = count;
   lastRenderedTop = curNav.top;
   lastRenderedSelected = curNav.selected;
+  lastRenderedSelectedY = curNav.selectedRowY;
+  lastRenderedSelectedH = curNav.selectedRowH;
 }
