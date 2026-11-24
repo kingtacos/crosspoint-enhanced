@@ -511,12 +511,13 @@ void EpubReaderActivity::prerenderNextPageTick() {
   orientedMarginLeft += SETTINGS.screenMargin;
   orientedMarginRight += SETTINGS.screenMargin;
 
-  // Prewarm glyphs for page N+1 once so both the shadow B/W pass and any
-  // grayscale AA pass on turn hit RAM cache with zero SD font stalls.
+  // Prewarm glyphs for page N+1 and keep the scope alive across the shadow B/W
+  // render — ~PrewarmScope() clears the font cache on destruction!
+  std::optional<FontCacheManager::PrewarmScope> prewarmScope;
   if (auto* fcm = renderer.getFontCacheManager()) {
-    auto scope = fcm->createPrewarmScope();
+    prewarmScope.emplace(fcm->createPrewarmScope());
     p->render(renderer, fontId, orientedMarginLeft, orientedMarginTop);
-    scope.endScanAndPrewarm();
+    prewarmScope->endScanAndPrewarm();
   }
 
   // Temporarily advance section->currentPage so renderStatusBar() draws page N+1's
@@ -533,6 +534,7 @@ void EpubReaderActivity::prerenderNextPageTick() {
     p->render(renderer, fontId, orientedMarginLeft, orientedMarginTop);
     renderStatusBar();
   }
+  prewarmScope.reset();
   section->currentPage = savedPage;
   currentPageBookmarked = savedBm;
 
@@ -2306,15 +2308,21 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     ~PxcSlotGuard() { ImageBlock::releaseRenderCache(); }
   } pxcSlotGuard;
 
-  if (!preRenderedBw) {
+  // Keep PrewarmScope alive for the entire renderContents() call (including the
+  // grayscale AA passes): ~PrewarmScope() calls clearCache() on destruction!
+  // Only skip prewarm when we have a pre-rendered B/W shadow buffer AND no text AA.
+  std::optional<FontCacheManager::PrewarmScope> scope;
+  if (!preRenderedBw || SETTINGS.textAntiAliasing) {
     auto* fcm = renderer.getFontCacheManager();
-    auto scope = fcm->createPrewarmScope();
+    scope.emplace(fcm->createPrewarmScope());
     page->render(renderer, fontId, orientedMarginLeft, orientedMarginTop);
     // Scan the status bar too: a CJK book/chapter title redirected to the SD
     // fallback font joins the page's single batch prewarm instead of triggering
     // its own SD pass after the scope ends.
-    renderStatusBar();
-    scope.endScanAndPrewarm();
+    if (!preRenderedBw) {
+      renderStatusBar();
+    }
+    scope->endScanAndPrewarm();
   }
   const auto tPrewarm = millis();
 
