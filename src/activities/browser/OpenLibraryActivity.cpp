@@ -493,6 +493,10 @@ void OpenLibraryActivity::onEnter() {
   if (auto* fcm = renderer.getFontCacheManager()) {
     fcm->releaseSdFontCaches();
   }
+  olHttp.setTimeout(15000);
+  olHttp.setReuse(true);
+  olHttp.setFollowRedirects(3);
+  olHttp.setUserAgent("CrossPoint-ESP32-" CROSSPOINT_VERSION);
   flashIndex.mount();
   // Kick off saved Wi-Fi in the background and show the shelves menu immediately
   // (0 ms perceived wait while browsing shelves or typing a search query).
@@ -502,6 +506,7 @@ void OpenLibraryActivity::onEnter() {
 }
 
 void OpenLibraryActivity::onExit() {
+  olHttp.end();
   releaseBooks();
   flashIndex.unmount();
   CatalogActivity::onExit();
@@ -866,6 +871,15 @@ void OpenLibraryActivity::returnToBookList() {
   requestUpdate();
 }
 
+bool OpenLibraryActivity::fetchOpenLibraryStream(const std::string& url,
+                                                 const freeink::SecureHttpClient::DataCallback& onData) {
+  WifiPowerSaveGuard psGuard;
+  if (!olHttp.begin(url)) return false;
+  olHttp.addHeader("Accept", "application/json");
+  const int status = olHttp.GET(onData);
+  return status >= 200 && status < 300;
+}
+
 std::string OpenLibraryActivity::fetchWorkSynopsis(const std::string& workKey) {
   if (workKey.empty() || workKey[0] != '/') return {};
   if (!wifiConnected() && !waitForSavedWifi(4000)) return {};
@@ -884,15 +898,10 @@ std::string OpenLibraryActivity::fetchWorkSynopsis(const std::string& workKey) {
                    WorkDetailParseCtx::onArrayEnd};
   StreamingJsonParser parser(cb);
 
-  HttpDownloader::FetchOptions opts;
-  opts.accept = "application/json";
-  HttpDownloader::fetchUrl(
-      url,
-      [&parser, &ctx](const uint8_t* data, const size_t len) {
-        parser.feed(reinterpret_cast<const char*>(data), len);
-        return !parser.hasError() && !ctx.done;
-      },
-      opts);
+  fetchOpenLibraryStream(url, [&parser, &ctx](const uint8_t* data, const size_t len) {
+    parser.feed(reinterpret_cast<const char*>(data), len);
+    return !parser.hasError() && !ctx.done;
+  });
   return ctx.description;
 }
 
@@ -957,7 +966,7 @@ void OpenLibraryActivity::activateIndex(const int index) {
     std::string path = bookPath(books[index]);
     APP_STATE.openEpubPath = path;
     APP_STATE.saveToFile();
-    silentRestartToReader();
+    if (!teardownWifiWithoutReboot()) silentRestartToReader();
     activityManager.goToReader(std::move(path));
     return;
   }
@@ -1173,17 +1182,11 @@ void OpenLibraryActivity::fetchOpenLibraryList(const std::string& title, const s
                    OlParseCtx::onArrayEnd};
   StreamingJsonParser parser(cb);
 
-  HttpDownloader::FetchOptions opts;
-  opts.accept = "application/json";
-
-  const bool ok = HttpDownloader::fetchUrl(
-      url,
-      [&parser, &ctx](const uint8_t* data, const size_t len) {
-        parser.feed(reinterpret_cast<const char*>(data), len);
-        // Early-abort stream as soon as MAX_BOOKS have been parsed.
-        return !parser.hasError() && !ctx.done;
-      },
-      opts);
+  const bool ok = fetchOpenLibraryStream(url, [&parser, &ctx](const uint8_t* data, const size_t len) {
+    parser.feed(reinterpret_cast<const char*>(data), len);
+    // Early-abort stream as soon as MAX_BOOKS have been parsed.
+    return !parser.hasError() && !ctx.done;
+  });
 
   RenderLock lock;
   if ((!ok && !ctx.done) || parser.hasError()) {
@@ -1407,13 +1410,16 @@ std::string OpenLibraryActivity::resolveLibgenDownloadUrl(const Book& book) {
 }
 
 void OpenLibraryActivity::downloadBook(Book book) {
+  // Close any idle Open Library keep-alive socket before LibGen TLS & download.
+  olHttp.end();
   const std::string filename = downloadDestination(book);
   // Set prepareLine BEFORE beginDownload() so beginDownload's single
-  // requestUpdate(true) renders it in one pass (saves a redundant ~500ms e-ink refresh).
+  // requestUpdate(true) renders it in one pass (saves a redundant ~500ms e-ink
+  // refresh and stays accurate while the 48 KB framebuffer is lent to SD I/O).
   {
     RenderLock lock;
     releaseBooks();
-    prepareLine = "Finding EPUB on LibGen...";
+    prepareLine = "Downloading EPUB...";
   }
   beginDownload(book.title);
 
@@ -1445,24 +1451,30 @@ void OpenLibraryActivity::downloadBook(Book book) {
 
   // Prefer plain HTTP for the CDN bulk EPUB transfer: skips a second TLS 1.3
   // handshake and wolfSSL software decryption (~4-5x faster on ESP32-C3).
-  // Falls back to HTTPS automatically if plain HTTP is rejected.
+  // Lend the 48 KB framebuffer to HttpDownloader via buildscratch so it writes
+  // contiguous 48 KB multi-sector blocks to SD with zero extra heap allocation
+  // and zero mid-download e-ink refresh stalls.
   HttpDownloader::DownloadError result = HttpDownloader::HTTP_ERROR;
-  if (downloadUrl.rfind("https://", 0) == 0 && downloadUrl.find("libgen.") == std::string::npos) {
-    const std::string httpUrl = "http://" + downloadUrl.substr(8);
-    result = downloadFile(httpUrl, filename);
-    if (result == HttpDownloader::HTTP_ERROR) {
+  {
+    GfxRenderer::FrameBufferLoan fbLoan(renderer);
+    if (downloadUrl.rfind("https://", 0) == 0 && downloadUrl.find("libgen.") == std::string::npos) {
+      const std::string httpUrl = "http://" + downloadUrl.substr(8);
+      result = downloadFile(httpUrl, filename);
+      if (result == HttpDownloader::HTTP_ERROR) {
+        result = downloadFile(downloadUrl, filename);
+      }
+    } else {
       result = downloadFile(downloadUrl, filename);
     }
-  } else {
-    result = downloadFile(downloadUrl, filename);
   }
 
   if (result == HttpDownloader::OK) {
     if (!verifyAndRegisterEpub(filename)) return;
-    // Jump straight into reading the freshly downloaded book!
+    // Jump straight into reading the freshly downloaded book (zero reboot when
+    // heap is healthy after esp_wifi_deinit(), saving ~2s!).
     APP_STATE.openEpubPath = filename;
     APP_STATE.saveToFile();
-    silentRestartToReader();
+    if (!teardownWifiWithoutReboot()) silentRestartToReader();
     activityManager.goToReader(filename);
     return;
   }

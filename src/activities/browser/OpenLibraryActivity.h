@@ -1,5 +1,7 @@
 #pragma once
 
+#include <SecureHttpClient.h>
+
 #include <string>
 #include <vector>
 
@@ -55,6 +57,10 @@ class OpenLibraryActivity final : public CatalogActivity {
   uint8_t shelfFetchedMask = 0;
   int currentShelfIndex = -1;
   FlashBookIndex flashIndex;
+  // Persistent keep-alive HTTP/1.1 client for plain-HTTP openlibrary.org
+  // requests (shelves, searches, synopses) — skips DNS + TCP handshake on
+  // subsequent taps. Closed on exit and before LibGen downloads.
+  freeink::SecureHttpClient olHttp;
 
   // --- CatalogActivity / UiListActivity contract -----------------------------
   int listCount() const override { return state == State::BROWSING ? static_cast<int>(rowItems.size()) : 0; }
@@ -94,6 +100,7 @@ class OpenLibraryActivity final : public CatalogActivity {
   static std::string shelfCachePath(int shelfIdx);
 
   // --- Network: Open Library + open-slum.org + LibGen ------------------------
+  bool fetchOpenLibraryStream(const std::string& url, const freeink::SecureHttpClient::DataCallback& onData);
   void fetchOpenLibraryList(const std::string& title, const std::string& url);
   std::string fetchWorkSynopsis(const std::string& workKey);
   void ensureLibgenMirrors(bool forceRefresh = false);

@@ -1,10 +1,12 @@
 #include "HttpDownloader.h"
 
 #include <Arduino.h>
+#include <BuildScratch.h>
 #include <Logging.h>
 #include <ResumableFetch.h>
 
 #include <algorithm>
+#include <cstring>
 #include <functional>
 #include <string>
 
@@ -275,34 +277,55 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
     return FILE_ERROR;
   }
 
-  // Buffer small 512-2048 B socket chunks into contiguous 8 KB multi-sector SD
+  // Buffer small 512-2048 B socket chunks into contiguous multi-sector SD
   // writes (SdFat CMD25 is significantly faster than frequent small writes).
-  static constexpr size_t SD_WRITE_BUF_SIZE = 8192;
-  std::vector<uint8_t> writeBuf;
-  writeBuf.reserve(SD_WRITE_BUF_SIZE);
+  // If the caller lent the 48 KB framebuffer via GfxRenderer::FrameBufferLoan,
+  // claim it directly via buildscratch (zero heap allocated, 48 KB writes!).
+  static constexpr size_t SD_WRITE_BUF_SIZE = 16384;
+  size_t scratchLen = 0;
+  uint8_t* scratchBuf = buildscratch::claim(SD_WRITE_BUF_SIZE, &scratchLen);
+  struct ScratchRelease {
+    const uint8_t* ptr;
+    ~ScratchRelease() {
+      if (ptr) buildscratch::release(ptr);
+    }
+  } scratchGuard{scratchBuf};
 
-  auto flushWriteBuf = [&file, &writeBuf]() -> bool {
-    if (writeBuf.empty()) return true;
-    const bool ok = file.write(writeBuf.data(), writeBuf.size()) == writeBuf.size();
-    writeBuf.clear();
+  std::vector<uint8_t> heapBuf;
+  uint8_t* writeBufPtr = scratchBuf;
+  size_t writeBufCap = scratchLen;
+  if (!writeBufPtr) {
+    heapBuf.resize(SD_WRITE_BUF_SIZE);
+    writeBufPtr = heapBuf.data();
+    writeBufCap = heapBuf.size();
+  } else {
+    LOG_DBG("HTTP", "Using lent %zu B framebuffer as zero-heap SD write buffer", writeBufCap);
+  }
+  size_t writeBufUsed = 0;
+
+  auto flushWriteBuf = [&file, writeBufPtr, &writeBufUsed]() -> bool {
+    if (writeBufUsed == 0) return true;
+    const bool ok = file.write(writeBufPtr, writeBufUsed) == writeBufUsed;
+    writeBufUsed = 0;
     return ok;
   };
 
   freeink::FetchSink sink;
-  sink.write = [&file, &writeBuf, &flushWriteBuf](const uint8_t* data, size_t len) {
-    if (len >= SD_WRITE_BUF_SIZE) {
+  sink.write = [&file, writeBufPtr, writeBufCap, &writeBufUsed, &flushWriteBuf](const uint8_t* data, size_t len) {
+    if (len >= writeBufCap) {
       if (!flushWriteBuf()) return false;
       return file.write(data, len) == len;
     }
-    if (writeBuf.size() + len > SD_WRITE_BUF_SIZE) {
+    if (writeBufUsed + len > writeBufCap) {
       if (!flushWriteBuf()) return false;
     }
-    writeBuf.insert(writeBuf.end(), data, data + len);
+    std::memcpy(writeBufPtr + writeBufUsed, data, len);
+    writeBufUsed += len;
     return true;
   };
   // Reopening for write truncates: the server restarted the body from byte 0.
-  sink.rewind = [&file, &partPath, &writeBuf] {
-    writeBuf.clear();
+  sink.rewind = [&file, &partPath, &writeBufUsed] {
+    writeBufUsed = 0;
     file.close();
     return Storage.openFileForWrite("HTTP", partPath.c_str(), file);
   };

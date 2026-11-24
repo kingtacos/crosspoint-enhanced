@@ -7,6 +7,7 @@
 #include <Memory.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <esp_wifi.h>
 
 #include "MappedInputManager.h"
 #include "SilentRestart.h"
@@ -23,14 +24,23 @@ void CatalogActivity::onEnter() {
   app.on(ACTION_CANCEL, &CatalogActivity::onCancelEvent, this);
 }
 
-void CatalogActivity::onExit() {
-  Activity::onExit();
+bool CatalogActivity::teardownWifiWithoutReboot() {
   if (WiFi.getMode() != WIFI_MODE_NULL) {
     WiFi.disconnect(true, false);
     WiFi.mode(WIFI_OFF);
+    esp_wifi_deinit();
     delay(20);
-    // Only force a silent restart if heap is actually low or fragmented.
-    if (ESP.getFreeHeap() < 80000 || ESP.getMaxAllocHeap() < 40000) {
+  }
+  const uint32_t freeHeap = ESP.getFreeHeap();
+  const uint32_t maxBlock = ESP.getMaxAllocHeap();
+  LOG_INF("CAT", "Post-WiFi heap: free=%u max=%u", static_cast<unsigned>(freeHeap), static_cast<unsigned>(maxBlock));
+  return freeHeap >= 110000 && maxBlock >= 55000;
+}
+
+void CatalogActivity::onExit() {
+  Activity::onExit();
+  if (WiFi.getMode() != WIFI_MODE_NULL) {
+    if (!teardownWifiWithoutReboot()) {
       silentRestart();
     }
   }
@@ -247,7 +257,17 @@ void CatalogActivity::onDownloadProgress(const size_t downloaded, const size_t t
     if (mappedInput.wasHomeGesture()) cancelDownload = goHomeAfterCancel = true;
     routeTouch(mappedInput);
   }
+  // When the caller has lent the 48 KB framebuffer as a zero-heap SD write
+  // buffer (GfxRenderer::FrameBufferLoan), never draw or refresh mid-transfer.
+  if (!renderer.hasFrameBuffer()) {
+    return;
+  }
   const int percent = total > 0 ? static_cast<int>(static_cast<uint64_t>(downloaded) * 100 / total) : 0;
+  // Small EPUBs (< 1 MB) finish in ~1s over plain HTTP; skip intermediate
+  // blocking e-ink refreshes so the display never stalls the transfer.
+  if (total > 0 && total < 1024 * 1024 && percent > 0 && percent < 100) {
+    return;
+  }
   if (percent >= 100 || lastRenderedPercent < 0 || percent >= lastRenderedPercent + 25 ||
       now - lastProgressUpdateMs >= 5000) {
     lastRenderedPercent = percent;

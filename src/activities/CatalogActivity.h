@@ -61,6 +61,9 @@ class CatalogActivity : public UiListActivity {
   static bool startSavedWifiAsync();
   // Wait briefly for an in-flight saved Wi-Fi connection (or start one).
   bool waitForSavedWifi(unsigned long timeoutMs = 7000);
+  // Tear down Wi-Fi and return true if enough contiguous heap remains to
+  // transition straight into the reader without a ~2s silent reboot.
+  static bool teardownWifiWithoutReboot();
   void fail(StrId message);
   void beginLoading();
   void checkAndConnectWifi();
