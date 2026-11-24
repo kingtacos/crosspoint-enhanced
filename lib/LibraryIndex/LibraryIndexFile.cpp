@@ -227,6 +227,54 @@ bool LibraryIndexFile::readTitle(const ClixRecord& record, std::string& out) {
   return readBlobField(record, 1, out) && !out.empty();
 }
 
+bool LibraryIndexFile::readRowDisplay(const ClixRecord& record, std::string& title, std::string& author,
+                                      std::string* fileName) {
+  title.clear();
+  author.clear();
+  if (fileName) fileName->clear();
+  if (!opened || record.nameLen == 0) return false;
+  if (record.nameOff > head.nameLen || sizeof(uint64_t) > head.nameLen - record.nameOff ||
+      record.nameLen > head.nameLen - record.nameOff - sizeof(uint64_t)) {
+    return false;
+  }
+
+  // Fast path: read up to 512 bytes starting at the filename in a single SD transfer
+  // (covers filename + author + title for >99% of books in 1 seek instead of 6-7).
+  const uint32_t startOff = record.nameOff + sizeof(uint64_t);
+  const uint32_t avail = head.nameLen - startOff;
+  uint8_t buf[512];
+  const size_t toRead = std::min<size_t>(sizeof(buf), avail);
+  if (toRead >= record.nameLen && readAt(head.nameStart + startOff, buf, toRead)) {
+    const size_t nameLen = record.nameLen;
+    size_t pos = nameLen;
+    if (pos < toRead) {
+      const uint8_t authorLen = buf[pos++];
+      if (pos + authorLen <= toRead) {
+        if (authorLen > 0) author.assign(reinterpret_cast<const char*>(buf + pos), authorLen);
+        pos += authorLen;
+        if (pos < toRead) {
+          const uint8_t titleLen = buf[pos++];
+          if (pos + titleLen <= toRead) {
+            if (titleLen > 0) {
+              title.assign(reinterpret_cast<const char*>(buf + pos), titleLen);
+            } else {
+              title.assign(reinterpret_cast<const char*>(buf), nameLen);
+            }
+            if (fileName) fileName->assign(reinterpret_cast<const char*>(buf), nameLen);
+            return true;
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback for unusually long filename + author + title (>512 B combined).
+  if (!readAuthor(record, author)) author.clear();
+  if (!readTitle(record, title) || title.empty()) readName(record, title);
+  if (fileName) readName(record, *fileName);
+  return true;
+}
+
 bool LibraryIndexFile::readSourceAuthor(const ClixRecord& record, std::string& out) {
   return readBlobField(record, 2, out);
 }

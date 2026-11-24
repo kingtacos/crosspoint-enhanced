@@ -733,7 +733,6 @@ bool SdCardFont::load(const char* path) {
     bool canUseBmp16 = s.header.glyphCount <= UINT16_MAX;
     uint32_t expectedOffset = 0;
     uint32_t prevLast = 0;
-    EpdUnicodeInterval iv{};
 
     // A loaded table with this exact content -- another style of this file, or another size of
     // this family -- is shared instead of copied (see SharedIntervals). That saves the PEAK too:
@@ -747,50 +746,57 @@ bool SdCardFont::load(const char* path) {
         shareCandidates |= static_cast<uint16_t>(1u << k);
       }
     }
-    for (uint32_t j = 0; j < s.header.intervalCount; ++j) {
-      if (file.read(reinterpret_cast<uint8_t*>(&iv), sizeof(iv)) != sizeof(iv)) {
+    constexpr uint32_t IV_CHUNK = 64;
+    EpdUnicodeInterval ivChunk[IV_CHUNK];
+    for (uint32_t j = 0; j < s.header.intervalCount;) {
+      const uint32_t batch = std::min(IV_CHUNK, s.header.intervalCount - j);
+      const size_t batchBytes = batch * sizeof(EpdUnicodeInterval);
+      if (file.read(reinterpret_cast<uint8_t*>(ivChunk), batchBytes) != static_cast<int>(batchBytes)) {
         LOG_ERR("SDCF", "Failed to read interval %u for style %u", j, i);
         freeAll();
         return false;
       }
-      if (iv.first > iv.last) {
-        LOG_ERR("SDCF", "Style %u: invalid interval %u (first 0x%lX > last 0x%lX)", i, j,
-                static_cast<unsigned long>(iv.first), static_cast<unsigned long>(iv.last));
-        file.close();
-        freeAll();
-        return false;
-      }
-      const uint32_t span = iv.last - iv.first + 1;
-      const bool overlapsPrev = (j > 0 && iv.first <= prevLast);
-      const bool spanTooBig = (span > s.header.glyphCount);
-      const bool offsetMismatch = (iv.offset != expectedOffset);
-      const bool offsetOverruns = (iv.offset > s.header.glyphCount - span);
-      if (overlapsPrev || spanTooBig || offsetMismatch || offsetOverruns) {
-        LOG_ERR("SDCF", "Style %u: invalid interval layout at %u (overlap=%d span=%u offMis=%d offOver=%d)", i, j,
-                overlapsPrev, span, offsetMismatch, offsetOverruns);
-        file.close();
-        freeAll();
-        return false;
-      }
-      if (iv.first > UINT16_MAX || iv.last > UINT16_MAX || iv.offset > UINT16_MAX) {
-        canUseBmp16 = false;
-      }
-      for (size_t k = 0; k < MAX_SHARED_INTERVALS && shareCandidates != 0; k++) {
-        if ((shareCandidates & (1u << k)) == 0) continue;
-        const auto& shared = sharedIntervals[k];
-        // Compared by value, so an above-BMP record never equals a compact one and drops out here.
-        bool same;
-        if (shared.bmp16) {
-          const auto& r = static_cast<const PerStyle::BmpInterval16*>(shared.table)[j];
-          same = r.first == iv.first && r.last == iv.last && r.offset == iv.offset;
-        } else {
-          const auto& r = static_cast<const EpdUnicodeInterval*>(shared.table)[j];
-          same = r.first == iv.first && r.last == iv.last && r.offset == iv.offset;
+      for (uint32_t b = 0; b < batch; ++b, ++j) {
+        const EpdUnicodeInterval& cur = ivChunk[b];
+        if (cur.first > cur.last) {
+          LOG_ERR("SDCF", "Style %u: invalid interval %u (first 0x%lX > last 0x%lX)", i, j,
+                  static_cast<unsigned long>(cur.first), static_cast<unsigned long>(cur.last));
+          file.close();
+          freeAll();
+          return false;
         }
-        if (!same) shareCandidates &= static_cast<uint16_t>(~(1u << k));
+        const uint32_t span = cur.last - cur.first + 1;
+        const bool overlapsPrev = (j > 0 && cur.first <= prevLast);
+        const bool spanTooBig = (span > s.header.glyphCount);
+        const bool offsetMismatch = (cur.offset != expectedOffset);
+        const bool offsetOverruns = (cur.offset > s.header.glyphCount - span);
+        if (overlapsPrev || spanTooBig || offsetMismatch || offsetOverruns) {
+          LOG_ERR("SDCF", "Style %u: invalid interval layout at %u (overlap=%d span=%u offMis=%d offOver=%d)", i, j,
+                  overlapsPrev, span, offsetMismatch, offsetOverruns);
+          file.close();
+          freeAll();
+          return false;
+        }
+        if (cur.first > UINT16_MAX || cur.last > UINT16_MAX || cur.offset > UINT16_MAX) {
+          canUseBmp16 = false;
+        }
+        for (size_t k = 0; k < MAX_SHARED_INTERVALS && shareCandidates != 0; k++) {
+          if ((shareCandidates & (1u << k)) == 0) continue;
+          const auto& shared = sharedIntervals[k];
+          // Compared by value, so an above-BMP record never equals a compact one and drops out here.
+          bool same;
+          if (shared.bmp16) {
+            const auto& r = static_cast<const PerStyle::BmpInterval16*>(shared.table)[j];
+            same = r.first == cur.first && r.last == cur.last && r.offset == cur.offset;
+          } else {
+            const auto& r = static_cast<const EpdUnicodeInterval*>(shared.table)[j];
+            same = r.first == cur.first && r.last == cur.last && r.offset == cur.offset;
+          }
+          if (!same) shareCandidates &= static_cast<uint16_t>(~(1u << k));
+        }
+        expectedOffset += span;
+        prevLast = cur.last;
       }
-      expectedOffset += span;
-      prevLast = iv.last;
     }
 
     // Survived every record: share that table instead of allocating a copy.
@@ -831,14 +837,19 @@ bool SdCardFont::load(const char* path) {
         freeAll();
         return false;
       }
-      for (uint32_t j = 0; j < s.header.intervalCount; ++j) {
-        if (file.read(reinterpret_cast<uint8_t*>(&iv), sizeof(iv)) != sizeof(iv)) {
+      for (uint32_t j = 0; j < s.header.intervalCount;) {
+        const uint32_t batch = std::min(IV_CHUNK, s.header.intervalCount - j);
+        const size_t batchBytes = batch * sizeof(EpdUnicodeInterval);
+        if (file.read(reinterpret_cast<uint8_t*>(ivChunk), batchBytes) != static_cast<int>(batchBytes)) {
           LOG_ERR("SDCF", "Failed to read compact interval %u for style %u", j, i);
           freeAll();
           return false;
         }
-        s.bmpIntervals[j] = {static_cast<uint16_t>(iv.first), static_cast<uint16_t>(iv.last),
-                             static_cast<uint16_t>(iv.offset)};
+        for (uint32_t b = 0; b < batch; ++b, ++j) {
+          const EpdUnicodeInterval& cur = ivChunk[b];
+          s.bmpIntervals[j] = {static_cast<uint16_t>(cur.first), static_cast<uint16_t>(cur.last),
+                               static_cast<uint16_t>(cur.offset)};
+        }
       }
       s.intervalsAreBmp16 = true;
     } else {
@@ -1467,6 +1478,7 @@ int SdCardFont::prewarmStyle(uint8_t styleIdx, const uint32_t* codepoints, uint3
   }
 
   uint32_t sdTime = millis() - sdStart;
+  file.close();
   readOrder.reset();
 
   // Full render prewarm: load the ligatures (one-time per style) and then build
@@ -1535,9 +1547,17 @@ void SdCardFont::clearPersistentCache() {
     advanceTableSize_[i] = 0;
     advanceTableCapacity_[i] = 0;
   }
+  memset(asciiAdvancePresent_, 0, sizeof(asciiAdvancePresent_));
 }
 
 bool SdCardFont::advanceTableLookup(uint8_t styleIdx, uint32_t codepoint, uint16_t* outAdvance) const {
+  if (codepoint < 128) {
+    if ((asciiAdvancePresent_[styleIdx][codepoint >> 3] & (1u << (codepoint & 7))) != 0) {
+      if (outAdvance) *outAdvance = asciiAdvance_[styleIdx][codepoint];
+      return true;
+    }
+    return false;
+  }
   const AdvanceEntry* table = advanceTable_[styleIdx];
   const uint32_t size = advanceTableSize_[styleIdx];
   if (!table || size == 0) return false;
@@ -1609,6 +1629,12 @@ void SdCardFont::mergeIntoAdvanceTable(uint8_t styleIdx, const AdvanceEntry* sor
     }
   }
   advanceTableSize_[styleIdx] = mergedCap;
+  for (uint32_t idx = 0; idx < mergedCap; idx++) {
+    const uint32_t cp = table[idx].codepoint;
+    if (cp >= 128) break;  // table is sorted by codepoint
+    asciiAdvance_[styleIdx][cp] = table[idx].advanceX;
+    asciiAdvancePresent_[styleIdx][cp >> 3] |= static_cast<uint8_t>(1u << (cp & 7));
+  }
 }
 
 bool SdCardFont::hasAdvanceTable() const {
@@ -1620,6 +1646,11 @@ bool SdCardFont::hasAdvanceTable() const {
 
 uint16_t SdCardFont::getAdvance(uint32_t codepoint, uint8_t style) const {
   style &= (MAX_STYLES - 1);
+  if (codepoint < 128) {
+    return (asciiAdvancePresent_[style][codepoint >> 3] & (1u << (codepoint & 7))) != 0
+               ? asciiAdvance_[style][codepoint]
+               : 0;
+  }
   if (!advanceTable_[style]) return 0;
   const AdvanceEntry* table = advanceTable_[style];
   const uint32_t size = advanceTableSize_[style];

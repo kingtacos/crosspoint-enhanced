@@ -80,7 +80,7 @@ class BookMetadataCache {
   };
   std::unique_ptr<std::deque<SpineHrefIndexEntry>> spineHrefIndex;
 
-  static constexpr uint16_t LARGE_SPINE_THRESHOLD = 400;
+  static constexpr uint16_t LARGE_SPINE_THRESHOLD = 32;
 
   // FNV-1a 64-bit hash function
   static uint64_t fnvHash64(const std::string& s) {

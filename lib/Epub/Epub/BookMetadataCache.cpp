@@ -124,13 +124,16 @@ bool BookMetadataCache::beginTocPass() {
   if (spineHrefIndex) {
     spineHrefIndex->resize(spineCount);
     spineFile.seek(0);
-    for (int i = 0; i < spineCount; i++) {
-      auto entry = readSpineEntry(spineFile);
-      SpineHrefIndexEntry idx;
-      idx.hrefHash = fnvHash64(entry.href);
-      idx.hrefLen = static_cast<uint16_t>(entry.href.size());
-      idx.spineIndex = static_cast<int16_t>(i);
-      (*spineHrefIndex)[i] = idx;
+    {
+      serialization::BufferedFileReader spineReader(spineFile, BUILD_IO_BUFFER_SIZE);
+      for (int i = 0; i < spineCount; i++) {
+        auto entry = readSpineEntryFrom(spineReader);
+        SpineHrefIndexEntry idx;
+        idx.hrefHash = fnvHash64(entry.href);
+        idx.hrefLen = static_cast<uint16_t>(entry.href.size());
+        idx.spineIndex = static_cast<int16_t>(i);
+        (*spineHrefIndex)[i] = idx;
+      }
     }
     std::sort(spineHrefIndex->begin(), spineHrefIndex->end(),
               [](const SpineHrefIndexEntry& a, const SpineHrefIndexEntry& b) {
@@ -490,9 +493,16 @@ bool BookMetadataCache::load() {
   windowStarts.reserve((spineCount + SIZE_WINDOW - 1) / SIZE_WINDOW);
   const uint32_t lutSize = (static_cast<uint32_t>(spineCount) + tocCount) * sizeof(uint32_t);
   bookFile.seek(lutOffset + lutSize);
-  for (uint16_t i = 0; i < spineCount; i++) {
-    if (i % SIZE_WINDOW == 0) windowStarts.push_back(bookSize);
-    bookSize = readSpineEntry(bookFile).cumulativeSize;
+  {
+    serialization::BufferedFileReader reader(bookFile, 2048);
+    for (uint16_t i = 0; i < spineCount; i++) {
+      if (i % SIZE_WINDOW == 0) windowStarts.push_back(bookSize);
+      uint32_t hrefLen = 0;
+      serialization::readPod(reader, hrefLen);
+      if (hrefLen > 0) reader.seek(reader.position() + hrefLen);
+      serialization::readPod(reader, bookSize);
+      reader.seek(reader.position() + sizeof(int16_t));  // skip tocIndex
+    }
   }
 
   loaded = true;

@@ -1,5 +1,6 @@
 #include "ZipFile.h"
 
+#include <BufferedFile.h>
 #include <HalStorage.h>
 #include <InflateStream.h>
 #include <Logging.h>
@@ -85,13 +86,14 @@ bool ZipFile::loadAllFileStatSlims() {
   if (!loadZipDetails()) return false;
 
   file.seek(zipDetails.centralDirOffset);
+  serialization::BufferedFileReader reader(file, 2048);
 
   uint8_t hdr[46];
   char itemName[256];
   fileStatSlimCache.clear();
   fileStatSlimCache.reserve(zipDetails.totalEntries);
 
-  while (file.read(hdr, sizeof(hdr)) == static_cast<int>(sizeof(hdr))) {
+  while (reader.read(hdr, sizeof(hdr)) == sizeof(hdr)) {
     uint32_t sig;
     memcpy(&sig, hdr, 4);
     if (sig != 0x02014b50) break;  // End of list
@@ -107,16 +109,16 @@ bool ZipFile::loadAllFileStatSlims() {
     memcpy(&fileStat.localHeaderOffset, hdr + 42, 4);
 
     if (nameLen < sizeof(itemName)) {
-      file.read(itemName, nameLen);
+      reader.read(itemName, nameLen);
       itemName[nameLen] = '\0';
       fileStatSlimCache.emplace(itemName, fileStat);
     } else {
       // Skip over oversized entry names to avoid writing past fixed buffer.
-      file.seekCur(nameLen);
+      reader.seek(reader.position() + nameLen);
     }
 
     // Skip the rest of this entry (extra field + comment)
-    if (m + k > 0) file.seekCur(m + k);
+    if (m + k > 0) reader.seek(reader.position() + m + k);
   }
 
   // Set cursor to start of central directory for sequential access
@@ -151,6 +153,7 @@ bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat) {
   uint32_t entryStart = startPos;
   bool wrapped = false;
   file.seek(entryStart);
+  serialization::BufferedFileReader reader(file, 2048);
 
   const size_t targetLen = strlen(filename);
   uint8_t header[CENTRAL_HEADER_BYTES];
@@ -160,13 +163,13 @@ bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat) {
     // stop if we've wrapped and reached our start position
     if (wrapped && entryStart >= startPos) break;
 
-    if (file.read(header, sizeof(header)) != static_cast<int>(sizeof(header)) ||
+    if (reader.read(header, sizeof(header)) != sizeof(header) ||
         readLe32(header) != CENTRAL_HEADER_SIGNATURE) {
       // End of central directory
       if (!wrapped && startPos != zipDetails.centralDirOffset) {
         // Wrap around to beginning
         entryStart = zipDetails.centralDirOffset;
-        file.seek(entryStart);
+        reader.seek(entryStart);
         wrapped = true;
         continue;
       }
@@ -181,10 +184,10 @@ bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat) {
 
     // Skip names that are too long or cannot match by length
     if (nameLen == targetLen && nameLen < sizeof(itemName)) {
-      const int nameRead = file.read(itemName, nameLen);
-      if (nameRead != static_cast<int>(nameLen)) {
-        LOG_ERR("ZIP", "Failed to read entry name for %s: expected %u bytes, got %d", filename,
-                static_cast<unsigned int>(nameLen), nameRead);
+      const size_t nameRead = reader.read(itemName, nameLen);
+      if (nameRead != nameLen) {
+        LOG_ERR("ZIP", "Failed to read entry name for %s: expected %u bytes, got %u", filename,
+                static_cast<unsigned int>(nameLen), static_cast<unsigned int>(nameRead));
         break;
       }
       if (memcmp(itemName, filename, nameLen) == 0) {
@@ -203,7 +206,7 @@ bool ZipFile::loadFileStatSlim(const char* filename, FileStatSlim* fileStat) {
     }
 
     entryStart = nextEntry;
-    file.seek(entryStart);
+    reader.seek(entryStart);
   }
 
   return false;
@@ -336,8 +339,9 @@ int ZipFile::fillUncompressedSizes(std::deque<SizeTarget>& targets, std::deque<u
   const int targetCount = static_cast<int>(targets.size());
   uint8_t hdr[46];
   char itemName[256];
+  serialization::BufferedFileReader reader(file, 2048);
 
-  while (file.read(hdr, sizeof(hdr)) == static_cast<int>(sizeof(hdr))) {
+  while (reader.read(hdr, sizeof(hdr)) == sizeof(hdr)) {
     uint32_t sig;
     memcpy(&sig, hdr, 4);
     if (sig != 0x02014b50) break;
@@ -350,7 +354,7 @@ int ZipFile::fillUncompressedSizes(std::deque<SizeTarget>& targets, std::deque<u
     memcpy(&k, hdr + 32, 2);
 
     if (nameLen < 256) {
-      file.read(itemName, nameLen);
+      reader.read(itemName, nameLen);
       itemName[nameLen] = '\0';
 
       uint64_t hash = fnvHash64(itemName, nameLen);
@@ -372,10 +376,10 @@ int ZipFile::fillUncompressedSizes(std::deque<SizeTarget>& targets, std::deque<u
         break;
       }
     } else {
-      file.seekCur(nameLen);
+      reader.seek(reader.position() + nameLen);
     }
 
-    file.seekCur(m + k);
+    if (m + k > 0) reader.seek(reader.position() + m + k);
   }
 
   return matched;

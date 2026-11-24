@@ -519,7 +519,7 @@ void HomeActivity::render(RenderLock&&) {
     auto allGridCoversCached = [&]() {
       const int h = coverGridUi->thumbHeightFor();
       for (const auto& book : recentBooks) {
-        if (book.coverBmpPath.empty()) return false;
+        if (book.coverBmpPath.empty()) continue;
         if (!Storage.exists(UITheme::getCoverThumbPath(book.coverBmpPath, h).c_str())) return false;
       }
       return true;

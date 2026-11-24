@@ -401,36 +401,40 @@ int FontDecompressor::prewarmCache(const EpdFontData* fontData, const char* utf8
   uint32_t groupAlignedTracker[128] = {};  // running byte-aligned offset for each needed group
 
   if (fontData->glyphToGroup) {
-    // Frequency-grouped: single O(totalGlyphs) pass through glyphToGroup
+    // Frequency-grouped: single O(totalGlyphs) pass with O(1) group LUT + two-pointer slot cursor
     const auto& lastInterval = fontData->intervals[fontData->intervalCount - 1];
     const uint32_t totalGlyphs = lastInterval.offset + (lastInterval.last - lastInterval.first + 1);
 
+    uint8_t groupPosLut[256];
+    memset(groupPosLut, 0xFF, sizeof(groupPosLut));
+    for (uint8_t j = 0; j < groupCount; j++) {
+      if (neededGroups[j] < 256) {
+        groupPosLut[neededGroups[j]] = j;
+      }
+    }
+
+    uint16_t slotCur = 0;
     for (uint32_t i = 0; i < totalGlyphs; i++) {
       const uint16_t gi = fontData->glyphToGroup[i];
-      // Find this glyph's group position in neededGroups
-      uint8_t gpPos = groupCount;
-      for (uint8_t j = 0; j < groupCount; j++) {
-        if (neededGroups[j] == gi) {
-          gpPos = j;
-          break;
+      uint8_t gpPos = (gi < 256) ? groupPosLut[gi] : 0xFF;
+      if (gpPos == 0xFF && gi >= 256) {
+        for (uint8_t j = 0; j < groupCount; j++) {
+          if (neededGroups[j] == gi) {
+            gpPos = j;
+            break;
+          }
         }
       }
-      if (gpPos == groupCount) continue;  // not a needed group
+      if (gpPos == 0xFF) continue;  // not a needed group
 
       const EpdGlyph& glyph = fontData->glyph[i];
 
-      // Binary search in sorted slot.glyphs to find if glyph i is needed
-      int left = 0, right = (int)slot.glyphCount - 1;
-      while (left <= right) {
-        const int mid = left + (right - left) / 2;
-        if (slot.glyphs[mid].glyphIndex == i) {
-          slot.glyphs[mid].alignedOffset = groupAlignedTracker[gpPos];
-          break;
-        }
-        if (slot.glyphs[mid].glyphIndex < i)
-          left = mid + 1;
-        else
-          right = mid - 1;
+      while (slotCur < slot.glyphCount && slot.glyphs[slotCur].glyphIndex < i) {
+        slotCur++;
+      }
+      if (slotCur < slot.glyphCount && slot.glyphs[slotCur].glyphIndex == i) {
+        slot.glyphs[slotCur].alignedOffset = groupAlignedTracker[gpPos];
+        slotCur++;
       }
 
       if (glyph.width > 0 && glyph.height > 0) {
@@ -438,25 +442,29 @@ int FontDecompressor::prewarmCache(const EpdFontData* fontData, const char* utf8
       }
     }
   } else {
-    // Contiguous-group: iterate each needed group's glyphs directly
+    // Contiguous-group: iterate each needed group's glyphs with a single lower_bound + linear advance
     for (uint8_t g = 0; g < groupCount; g++) {
       const EpdFontGroup& group = fontData->groups[neededGroups[g]];
       uint32_t alignedOff = 0;
+      uint16_t slotCur = 0;
+      {
+        int left = 0, right = (int)slot.glyphCount;
+        while (left < right) {
+          const int mid = left + (right - left) / 2;
+          if (slot.glyphs[mid].glyphIndex < group.firstGlyphIndex)
+            left = mid + 1;
+          else
+            right = mid;
+        }
+        slotCur = static_cast<uint16_t>(left);
+      }
       for (uint16_t j = 0; j < group.glyphCount; j++) {
         const uint32_t glyphI = group.firstGlyphIndex + j;
         const EpdGlyph& glyph = fontData->glyph[glyphI];
 
-        int left = 0, right = (int)slot.glyphCount - 1;
-        while (left <= right) {
-          const int mid = left + (right - left) / 2;
-          if (slot.glyphs[mid].glyphIndex == glyphI) {
-            slot.glyphs[mid].alignedOffset = alignedOff;
-            break;
-          }
-          if (slot.glyphs[mid].glyphIndex < glyphI)
-            left = mid + 1;
-          else
-            right = mid - 1;
+        if (slotCur < slot.glyphCount && slot.glyphs[slotCur].glyphIndex == glyphI) {
+          slot.glyphs[slotCur].alignedOffset = alignedOff;
+          slotCur++;
         }
 
         if (glyph.width > 0 && glyph.height > 0) {

@@ -85,6 +85,10 @@ class LibraryIndexFile {
   // longer carries "Title - Author".
   bool readAuthor(const ClixRecord& record, std::string& out);
   bool readTitle(const ClixRecord& record, std::string& out);
+  // Single-read fast path fetching display title (falling back to filename),
+  // author, and optional filename in one contiguous SD transfer.
+  bool readRowDisplay(const ClixRecord& record, std::string& title, std::string& author,
+                      std::string* fileName = nullptr);
   // Cleaned author spelling before the library-wide spelling vote. Empty is a
   // valid value, so success is independent of `out.empty()`.
   bool readSourceAuthor(const ClixRecord& record, std::string& out);

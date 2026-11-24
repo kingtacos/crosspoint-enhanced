@@ -1,6 +1,7 @@
 #include "HttpDownloader.h"
 
 #include <Arduino.h>
+#include <BufferedFile.h>
 #include <BuildScratch.h>
 #include <Logging.h>
 #include <ResumableFetch.h>
@@ -217,20 +218,24 @@ HttpDownloader::DownloadError HttpDownloader::postToFile(const std::string& url,
 
   size_t downloaded = 0;
   bool writeFailed = false;
-  const int status = http.sendRequest(
-      "POST", reinterpret_cast<const uint8_t*>(body.data()), body.size(),
-      [&](const uint8_t* data, size_t len) {
-        const int st = http.getStatus();
-        if (st < 200 || st >= 300) return true;  // drain the error body
-        if (file.write(data, len) != len) {
-          writeFailed = true;
-          return false;
-        }
-        downloaded += len;
-        if (progress && http.hasContentLength()) progress(downloaded, http.getContentLength());
-        return true;
-      },
-      [cancelFlag] { return cancelFlag && *cancelFlag; });
+  int status = -1;
+  {
+    serialization::BufferedFileWriter bufferedFile(file, 4096);
+    status = http.sendRequest(
+        "POST", reinterpret_cast<const uint8_t*>(body.data()), body.size(),
+        [&](const uint8_t* data, size_t len) {
+          const int st = http.getStatus();
+          if (st < 200 || st >= 300) return true;  // drain the error body
+          bufferedFile.write(data, len);
+          downloaded += len;
+          if (progress && http.hasContentLength()) progress(downloaded, http.getContentLength());
+          return true;
+        },
+        [cancelFlag] { return cancelFlag && *cancelFlag; });
+    if (!bufferedFile.flush()) {
+      writeFailed = true;
+    }
+  }
   // Close before any remove() on the same path; DESTRUCTOR_CLOSES_FILE would
   // otherwise close only after the remove.
   if (file.isOpen()) file.close();

@@ -318,6 +318,9 @@ class SdCardFont {
   // Allocated entries. Merges fill spare capacity in place, and growth doubles it,
   // so a table moves a few times per section instead of on every layout pass.
   uint32_t advanceTableCapacity_[MAX_STYLES] = {};
+  // O(1) ASCII fast-path for layout advance lookups (avoids binary search on every Latin char).
+  uint16_t asciiAdvance_[MAX_STYLES][128] = {};
+  uint8_t asciiAdvancePresent_[MAX_STYLES][16] = {};
   bool advanceTableLookup(uint8_t styleIdx, uint32_t codepoint, uint16_t* outAdvance) const;
   // Merge sortedNew (sorted by codepoint, no overlap with existing) into the
   // advance table for styleIdx, preserving sort order; cap-truncates the tail.

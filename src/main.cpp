@@ -808,18 +808,19 @@ void setup() {
 
   setupDisplayAndFonts(resume != BootResume::Splash);
 
+  bool appStateNeedsSave = false;
   switch (resume) {
     case BootResume::Silent:
       // Splash skipped: the routing block below picks the target activity; the
       // panel keeps showing the pre-reboot popup until that first paint lands.
       break;
     case BootResume::SplashlessWake:
-      // One-shot flag: re-arm the splash for the next ordinary boot. Save
-      // before any painting so a hang in the blocking paint path can't strand
-      // us in a splashless-with-no-frame loop on the next boot.
+      // One-shot flag: re-arm the splash for the next ordinary boot. Deferred
+      // until just before activity entry so a direct reader wake only writes
+      // app_state.bin once instead of twice.
       APP_STATE.showBootScreen = true;
-      APP_STATE.saveToFile();
-      if (Storage.exists(SLEEP_FRAME_FILE) && loadSleepFrameBuffer()) {
+      appStateNeedsSave = true;
+      if (loadSleepFrameBuffer()) {
         if (gpio.deviceIsX3()) {
           // begin() clears the X3 controller RAM, so restore the saved frame as
           // the baseline for the first reader paint without refreshing the panel.
@@ -838,6 +839,14 @@ void setup() {
 
   // Output polarity is resolved per render by ActivityManager (night mode
   // inverts only the reading surfaces), so nothing to restore here.
+
+  const bool willResumeReader =
+      !recoveryFirmwareMode && !rebootedFromPanic && resume != BootResume::Silent && !openLibbySetup &&
+      !openStarterCatalog && !APP_STATE.openEpubPath.empty() && APP_STATE.lastSleepFromReader &&
+      !mappedInputManager.isPressed(MappedInputManager::Button::Back) && APP_STATE.readerActivityLoadCount == 0;
+  if (appStateNeedsSave && !willResumeReader) {
+    APP_STATE.saveToFile();
+  }
 
   if (recoveryFirmwareMode) {
     // Skip normal home/reader routing: jump straight into the SD firmware picker.

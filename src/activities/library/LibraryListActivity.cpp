@@ -725,10 +725,7 @@ bool LibraryListActivity::rowTextFor(const int entry, std::string& title, std::s
     // it has any, and with one spelling chosen per author across the library.
     // Re-parsing the name here would throw that away, and only works while the
     // name still looks like "Title - Author".
-    if (!index.readAuthor(record, author)) author.clear();
-    // The stored title when the book gave one, the filename otherwise.
-    if (!index.readTitle(record, title) || title.empty()) index.readName(record, title);
-    if (fileName) index.readName(record, *fileName);
+    index.readRowDisplay(record, title, author, fileName);
   }
   if (title.empty()) title = tr(STR_LIBRARY_UNKNOWN_TITLE);
   return true;
