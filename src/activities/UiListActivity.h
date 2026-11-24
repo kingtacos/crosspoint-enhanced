@@ -91,6 +91,9 @@ class UiListActivity : public Activity, protected UiAppHost {
   // activeNav() in shared code; `nav` is the single-list default storage.
   freeink::ui::ListNav nav;
   ButtonNavigator buttonNavigator;
+  int lastRenderedListCount = -1;
+  int lastRenderedTop = -1;
+  int lastRenderedSelected = -1;
 
  private:
   static void screenTrampoline(UiScreen& screen, void* user);

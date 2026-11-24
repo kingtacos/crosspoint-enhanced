@@ -22,6 +22,9 @@ UiListActivity::UiListActivity(const char* name, GfxRenderer& renderer, MappedIn
 void UiListActivity::onEnter() {
   Activity::onEnter();
   activeNav().reset();
+  lastRenderedListCount = -1;
+  lastRenderedTop = -1;
+  lastRenderedSelected = -1;
   resetUi();
   app.on(ACTION_ROW, &UiListActivity::rowActionTrampoline, this);
 #if FREEINK_CAP_TOUCH
@@ -261,5 +264,19 @@ void UiListActivity::render(RenderLock&&) {
     renderUi();
   }
   drawFooter();
-  renderer.displayBuffer();
+  const int count = listCount();
+  const auto& curNav = activeNav();
+  const bool rowSelectionOnlyMove = count > 0 && count == lastRenderedListCount && curNav.top == lastRenderedTop &&
+                                    curNav.selected != lastRenderedSelected && lastRenderedSelected >= 0;
+  if (rowSelectionOnlyMove) {
+    const auto& metrics = UITheme::getInstance().getMetrics();
+    const int headerBottom = metrics.topPadding + metrics.headerHeight;
+    renderer.displayWindow(0, headerBottom, renderer.getScreenWidth(),
+                           std::max(0, renderer.getScreenHeight() - headerBottom));
+  } else {
+    renderer.displayBuffer();
+  }
+  lastRenderedListCount = count;
+  lastRenderedTop = curNav.top;
+  lastRenderedSelected = curNav.selected;
 }
