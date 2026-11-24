@@ -34,7 +34,6 @@ HOT_O3_SEGMENTS = (
     "/JPEGDEC/",
     "/PNGdec/",
     "/Arduino-wolfSSL/",
-    "/GameBoyActivity.cpp",
 )
 
 
