@@ -557,6 +557,7 @@ class SecureHttpClient {
     uint8_t buf[READ_CHUNK];
     size_t remaining = count;
     unsigned long deadline = millis() + _timeoutMs;
+    uint8_t emptyPolls = 0;
     while (remaining > 0) {
       if (isAborted(shouldAbort)) return false;
       const size_t want = remaining < sizeof(buf) ? remaining : sizeof(buf);
@@ -564,9 +565,15 @@ class SecureHttpClient {
       if (n <= 0) {
         if (!c.connected() && c.available() == 0) return false;
         if (static_cast<int32_t>(millis() - deadline) >= 0) return false;
-        delay(2);
+        if (emptyPolls < 4) {
+          ++emptyPolls;
+          yield();
+        } else {
+          delay(1);
+        }
         continue;
       }
+      emptyPolls = 0;
       deadline = millis() + _timeoutMs;
       if (!emitBody(onData, buf, static_cast<size_t>(n))) return false;
       remaining -= static_cast<size_t>(n);
@@ -578,15 +585,22 @@ class SecureHttpClient {
   bool readUntilClose(Client& c, const DataCallback& onData, const AbortCallback& shouldAbort = nullptr) {
     uint8_t buf[READ_CHUNK];
     unsigned long deadline = millis() + _timeoutMs;
+    uint8_t emptyPolls = 0;
     for (;;) {
       if (isAborted(shouldAbort)) return false;
       const int n = c.read(buf, sizeof(buf));
       if (n <= 0) {
         if (!c.connected() && c.available() == 0) return true;
         if (static_cast<int32_t>(millis() - deadline) >= 0) return false;
-        delay(2);
+        if (emptyPolls < 4) {
+          ++emptyPolls;
+          yield();
+        } else {
+          delay(1);
+        }
         continue;
       }
+      emptyPolls = 0;
       deadline = millis() + _timeoutMs;
       if (!emitBody(onData, buf, static_cast<size_t>(n))) return false;
     }

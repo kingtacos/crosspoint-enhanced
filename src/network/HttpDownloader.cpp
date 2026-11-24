@@ -331,6 +331,7 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
   };
   sink.progress = progress;
 
+  const unsigned long dlStartMs = millis();
   size_t downloaded = 0;
   DownloadError result =
       runGetSecure(url, username, password, headers, sink, cancelFlag, &downloaded, downgradeRedirectsToHttp);
@@ -355,6 +356,9 @@ HttpDownloader::DownloadError HttpDownloader::downloadToFile(const std::string& 
     Storage.remove(partPath.c_str());
     return FILE_ERROR;
   }
-  LOG_DBG("HTTP", "Downloaded %zu bytes", downloaded);
+  const unsigned long elapsedMs = std::max<unsigned long>(1, millis() - dlStartMs);
+  const unsigned long kbps = static_cast<unsigned long>((static_cast<uint64_t>(downloaded) * 1000ULL) / (elapsedMs * 1024ULL));
+  LOG_INF("HTTP", "Downloaded %zu B in %lu ms (%lu KB/s, %s %zu B buf)", downloaded, elapsedMs, kbps,
+          scratchBuf ? "FB-loan" : "heap", writeBufCap);
   return OK;
 }

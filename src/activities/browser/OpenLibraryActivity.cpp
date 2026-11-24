@@ -1410,6 +1410,7 @@ std::string OpenLibraryActivity::resolveLibgenDownloadUrl(const Book& book) {
 }
 
 void OpenLibraryActivity::downloadBook(Book book) {
+  const unsigned long tapStartMs = millis();
   // Close any idle Open Library keep-alive socket before LibGen TLS & download.
   olHttp.end();
   const std::string filename = downloadDestination(book);
@@ -1433,7 +1434,9 @@ void OpenLibraryActivity::downloadBook(Book book) {
 
   ensureLibgenMirrors();
 
+  const unsigned long resolveStartMs = millis();
   const std::string downloadUrl = resolveLibgenDownloadUrl(book);
+  const unsigned long resolveMs = millis() - resolveStartMs;
   if (downloadUrl.empty()) {
     RenderLock lock;
     prepareLine.clear();
@@ -1454,6 +1457,7 @@ void OpenLibraryActivity::downloadBook(Book book) {
   // Lend the 48 KB framebuffer to HttpDownloader via buildscratch so it writes
   // contiguous 48 KB multi-sector blocks to SD with zero extra heap allocation
   // and zero mid-download e-ink refresh stalls.
+  const unsigned long xferStartMs = millis();
   HttpDownloader::DownloadError result = HttpDownloader::HTTP_ERROR;
   {
     GfxRenderer::FrameBufferLoan fbLoan(renderer);
@@ -1467,6 +1471,7 @@ void OpenLibraryActivity::downloadBook(Book book) {
       result = downloadFile(downloadUrl, filename);
     }
   }
+  const unsigned long xferMs = millis() - xferStartMs;
 
   if (result == HttpDownloader::OK) {
     if (!verifyAndRegisterEpub(filename)) return;
@@ -1474,7 +1479,10 @@ void OpenLibraryActivity::downloadBook(Book book) {
     // heap is healthy after esp_wifi_deinit(), saving ~2s!).
     APP_STATE.openEpubPath = filename;
     APP_STATE.saveToFile();
-    if (!teardownWifiWithoutReboot()) silentRestartToReader();
+    const bool noReboot = teardownWifiWithoutReboot();
+    LOG_INF("OLIB", "Tap-to-reader: %lu ms total (resolve %lu ms, download %lu ms, %s)",
+            millis() - tapStartMs, resolveMs, xferMs, noReboot ? "zero-reboot" : "reboot");
+    if (!noReboot) silentRestartToReader();
     activityManager.goToReader(filename);
     return;
   }
