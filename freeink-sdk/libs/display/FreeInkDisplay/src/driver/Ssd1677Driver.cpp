@@ -482,8 +482,7 @@ void Ssd1677Driver::refresh(EpdBus& bus, RefreshMode mode, bool turnOff, bool as
   }
   // Board B/W LUT for this mode: load it so the custom-LUT branch below activates
   // it without the OTP reload. Not while a grayscale LUT is already loaded.
-  const unsigned char* fastModeLut =
-      (isX4ReaderMode() && _cfg.readerFastLut != nullptr) ? _cfg.readerFastLut : _cfg.fastLut;
+  const unsigned char* fastModeLut = isX4ReaderMode() ? _cfg.readerFastLut : _cfg.fastLut;
   const unsigned char* modeLut = (mode == RefreshMode::Fast)   ? fastModeLut
                                  : (mode == RefreshMode::Half) ? _cfg.halfLut
                                                                : _cfg.fullLut;
@@ -938,16 +937,21 @@ void Ssd1677Driver::setCustomLut(EpdBus& bus, bool enabled, const unsigned char*
   for (uint16_t i = 0; i < 105; i++) {
     bus.data(pgm_read_byte(&data[i]));
   }
-  bus.cmd(CMD_GATE_VOLTAGE);  // VGH
-  bus.data(pgm_read_byte(&data[105]));
+  // When byte 105 (VGH) is non-zero, apply the LUT's voltage/VCOM tail;
+  // when 0x00, leave the panel's factory-calibrated OTP voltages & VCOM intact.
+  const uint8_t vgh = pgm_read_byte(&data[105]);
+  if (vgh != 0) {
+    bus.cmd(CMD_GATE_VOLTAGE);  // VGH
+    bus.data(vgh);
 
-  bus.cmd(CMD_SOURCE_VOLTAGE);  // VSH1, VSH2, VSL
-  bus.data(pgm_read_byte(&data[106]));
-  bus.data(pgm_read_byte(&data[107]));
-  bus.data(pgm_read_byte(&data[108]));
+    bus.cmd(CMD_SOURCE_VOLTAGE);  // VSH1, VSH2, VSL
+    bus.data(pgm_read_byte(&data[106]));
+    bus.data(pgm_read_byte(&data[107]));
+    bus.data(pgm_read_byte(&data[108]));
 
-  bus.cmd(CMD_WRITE_VCOM);  // VCOM
-  bus.data(pgm_read_byte(&data[109]));
+    bus.cmd(CMD_WRITE_VCOM);  // VCOM
+    bus.data(pgm_read_byte(&data[109]));
+  }
 
   // The border register keeps its last value across refreshes; a follow-LUT value
   // (Sticky's 0x01) would now track the loaded grayscale LUT and drive the border

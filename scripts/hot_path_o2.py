@@ -6,7 +6,18 @@ and chapter pagination on the ESP32-C3.
 
 Import("env")
 
-HOT_SEGMENTS = ("/GfxRenderer/", "/EpdFont/", "/Epub/")
+HOT_SEGMENTS = (
+    "/GfxRenderer/",
+    "/EpdFont/",
+    "/Epub/",
+    "/JPEGDEC/",
+    "/PNGdec/",
+    "/AnimatedGIF/",
+    "/JpegToBmpConverter/",
+    "/PngToBmpConverter/",
+    "/BmpToBmpConverter/",
+    "/GifToBmpConverter/",
+)
 
 
 def boost_hot_paths(env, node):

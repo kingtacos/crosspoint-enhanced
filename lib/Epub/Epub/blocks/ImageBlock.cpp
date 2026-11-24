@@ -296,7 +296,11 @@ bool ImageBlock::hasValidCache() const {
   return readValidCacheHeader(cacheFile, width, height, cachedWidth, cachedHeight);
 }
 
-bool ImageBlock::needsDecode() const { return !imageFailedThisRender(imagePath) && !hasValidCache(); }
+bool ImageBlock::needsDecode() const {
+  // Small inline ornaments/fleurons/icons decode faster than a separate placeholder refresh.
+  if (static_cast<int32_t>(width) * static_cast<int32_t>(height) <= 40000) return false;
+  return !imageFailedThisRender(imagePath) && !hasValidCache();
+}
 
 void ImageBlock::clearRenderFailures() { failedImageCount = 0; }
 
