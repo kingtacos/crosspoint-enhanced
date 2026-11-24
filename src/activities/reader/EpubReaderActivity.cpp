@@ -2109,7 +2109,16 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   const bool pageHasImagesNeedingDecode = pageHasImages && page->hasImagesNeedingDecode();
   const bool manualRefreshPending = forcedRefreshPending;
   forcedRefreshPending = false;
-  const bool cleanImageBasePending = manualRefreshPending || pagesUntilFullRefresh <= 1;
+  // Consecutive image pages shouldn't force a blocking ~850 ms HALF_REFRESH on
+  // every single turn — clean every 5 image pages (or on manual refresh), while
+  // still keeping pagesUntilFullRefresh = 1 for when reading returns to text.
+  const bool cleanImageBasePending =
+      manualRefreshPending || (pageHasImages ? (consecutiveImagePages >= 5) : (pagesUntilFullRefresh <= 1));
+  if (pageHasImages) {
+    consecutiveImagePages = cleanImageBasePending ? 1 : (consecutiveImagePages + 1);
+  } else {
+    consecutiveImagePages = 0;
+  }
   const bool needsTextGrayscale = SETTINGS.textAntiAliasing;
   const bool needsAnyGrayscale = needsTextGrayscale || (pageHasImages && !BoardConfig::isEegoA4());
   const bool absoluteImageGrayscale = pageHasImages && !gpio.deviceIsX3() &&

@@ -144,6 +144,7 @@ class EpubReaderActivity final : public ReaderActivity {
   void predecodeNextPageImageTick();
   int lastPredecodedSpine = -1;
   int lastPredecodedPage = -1;
+  int consecutiveImagePages = 0;
   bool anyButtonPressed() const;
   // A background build failed in this spine. The error would likely recur, so from then on the
   // spine is built only as far as the reader goes; pages from earlier build steps stay readable.
