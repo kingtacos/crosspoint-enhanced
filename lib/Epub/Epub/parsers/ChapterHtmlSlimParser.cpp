@@ -1761,26 +1761,23 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
                 }
 
                 if (hasCssHeight && hasCssWidth && dims.width > 0 && dims.height > 0) {
-                  // Both CSS height and width set: resolve both, then clamp to viewport preserving requested ratio
-                  displayHeight = static_cast<int>(
+                  // Both CSS height and width set: resolve the requested box, then fit-contain
+                  // inside it preserving the image's natural aspect ratio (prevents squished
+                  // covers from common `width: 100%; height: 100%` EPUB stylesheets).
+                  int boxHeight = static_cast<int>(
                       imgStyle.imageHeight.toPixels(emSize, static_cast<float>(self->viewportHeight)) + 0.5f);
-                  displayWidth =
+                  int boxWidth =
                       static_cast<int>(imgStyle.imageWidth.toPixels(emSize, static_cast<float>(containerWidth)) + 0.5f);
-                  if (displayHeight < 1) displayHeight = 1;
-                  if (displayWidth < 1) displayWidth = 1;
-                  if (displayWidth > containerWidth || displayHeight > self->viewportHeight) {
-                    float scaleX =
-                        (displayWidth > containerWidth) ? static_cast<float>(containerWidth) / displayWidth : 1.0f;
-                    float scaleY = (displayHeight > self->viewportHeight)
-                                       ? static_cast<float>(self->viewportHeight) / displayHeight
-                                       : 1.0f;
-                    float scale = (scaleX < scaleY) ? scaleX : scaleY;
-                    displayWidth = static_cast<int>(displayWidth * scale + 0.5f);
-                    displayHeight = static_cast<int>(displayHeight * scale + 0.5f);
-                    if (displayWidth < 1) displayWidth = 1;
-                    if (displayHeight < 1) displayHeight = 1;
-                  }
-                  LOG_DBG("EHP", "Display size from CSS height+width: %dx%d", displayWidth, displayHeight);
+                  if (boxHeight < 1) boxHeight = 1;
+                  if (boxWidth < 1) boxWidth = 1;
+                  if (boxWidth > containerWidth) boxWidth = containerWidth;
+                  if (boxHeight > self->viewportHeight) boxHeight = self->viewportHeight;
+                  const float scaleX = static_cast<float>(boxWidth) / dims.width;
+                  const float scaleY = static_cast<float>(boxHeight) / dims.height;
+                  const float scale = (scaleX < scaleY) ? scaleX : scaleY;
+                  displayWidth = std::max(1, static_cast<int>(dims.width * scale + 0.5f));
+                  displayHeight = std::max(1, static_cast<int>(dims.height * scale + 0.5f));
+                  LOG_DBG("EHP", "Display size from CSS height+width (contain): %dx%d", displayWidth, displayHeight);
                 } else if (hasCssHeight && !hasCssWidth && dims.width > 0 && dims.height > 0) {
                   // Use CSS height (resolve % against viewport height) and derive width from aspect ratio
                   displayHeight = static_cast<int>(
@@ -1822,16 +1819,20 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
                   if (displayHeight < 1) displayHeight = 1;
                   LOG_DBG("EHP", "Display size from CSS width: %dx%d", displayWidth, displayHeight);
                 } else {
-                  // Scale to fit container while maintaining aspect ratio
-                  int maxWidth = containerWidth;
-                  int maxHeight = self->viewportHeight;
-                  float scaleX = (dims.width > maxWidth) ? (float)maxWidth / dims.width : 1.0f;
-                  float scaleY = (dims.height > maxHeight) ? (float)maxHeight / dims.height : 1.0f;
+                  // Fit to page while maintaining aspect ratio.
+                  // Illustrations/covers (>= 200px on either axis) scale up cleanly (up to 2x)
+                  // to fill the 480x800 viewport; tiny inline icons/fleurons stay at 1:1.
+                  const int maxWidth = containerWidth;
+                  const int maxHeight = self->viewportHeight;
+                  const float scaleX = static_cast<float>(maxWidth) / dims.width;
+                  const float scaleY = static_cast<float>(maxHeight) / dims.height;
                   float scale = (scaleX < scaleY) ? scaleX : scaleY;
-                  if (scale > 1.0f) scale = 1.0f;
+                  const bool isIllustration = dims.width >= 200 || dims.height >= 200;
+                  const float maxUpscale = isIllustration ? 2.0f : 1.0f;
+                  if (scale > maxUpscale) scale = maxUpscale;
 
-                  displayWidth = (int)(dims.width * scale);
-                  displayHeight = (int)(dims.height * scale);
+                  displayWidth = std::max(1, static_cast<int>(dims.width * scale + 0.5f));
+                  displayHeight = std::max(1, static_cast<int>(dims.height * scale + 0.5f));
                   LOG_DBG("EHP", "Display size: %dx%d (scale %.2f)", displayWidth, displayHeight, scale);
                 }
 
@@ -1892,14 +1893,22 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
                 // bar / big screen margin) absorbs that overflow silently, but with a
                 // thin reserve it crosses the physical screen edge and fails
                 // ImageBlock::render's bounds check, dropping the image entirely.
-                // The image starts below the previous line's glyphs; its top margin can cover them.
-                imageMarginTop = static_cast<int16_t>(
-                    std::max<int>(imageMarginTop, self->lastLineGlyphBottom() - self->currentPageNextY));
-                if (self->currentPageNextY + imageMarginTop + displayHeight > self->viewportHeight) {
-                  const int room = self->viewportHeight - displayHeight - self->currentPageNextY;
-                  imageMarginTop = static_cast<int16_t>(room > 0 ? room : 0);
+                // Vertically center standalone full-page / near-full-page illustrations on a fresh page.
+                const bool standaloneFullPage =
+                    self->currentPage->elements.empty() && displayHeight * 100 >= self->viewportHeight * 72;
+                int yPos = self->currentPageNextY;
+                if (standaloneFullPage) {
+                  yPos = std::max(0, (self->viewportHeight - displayHeight) / 2);
+                } else {
+                  imageMarginTop = static_cast<int16_t>(
+                      std::max<int>(imageMarginTop, self->lastLineGlyphBottom() - self->currentPageNextY));
+                  if (self->currentPageNextY + imageMarginTop + displayHeight > self->viewportHeight) {
+                    const int room = self->viewportHeight - displayHeight - self->currentPageNextY;
+                    imageMarginTop = static_cast<int16_t>(room > 0 ? room : 0);
+                  }
+                  self->currentPageNextY += imageMarginTop;
+                  yPos = self->currentPageNextY;
                 }
-                self->currentPageNextY += imageMarginTop;
 
                 auto imageBlock =
                     makeUniqueNoThrow<ImageBlock>(cachedImagePath, resolvedPath, displayWidth, displayHeight);
@@ -1908,16 +1917,16 @@ void XMLCALL ChapterHtmlSlimParser::startElement(void* userData, const XML_Char*
                   return;
                 }
                 int xPos = (self->viewportWidth - displayWidth) / 2;
-                auto pageImage = makeUniqueNoThrow<PageImage>(std::move(imageBlock), xPos, self->currentPageNextY);
+                auto pageImage = makeUniqueNoThrow<PageImage>(std::move(imageBlock), xPos, yPos);
                 if (!pageImage) {
                   LOG_ERR("EHP", "Failed to create PageImage");
                   return;
                 }
                 self->currentPage->elements.push_back(std::move(pageImage));
                 self->setCurrentPageVisibleOffset(self->visibleTextOffset);
-                self->noteContent(self->currentPageNextY, self->currentPageNextY + displayHeight);
+                self->noteContent(yPos, yPos + displayHeight);
                 self->keepWithNextLines = 0;
-                self->currentPageNextY += displayHeight + imageMarginBottom;
+                self->currentPageNextY = standaloneFullPage ? self->viewportHeight : (yPos + displayHeight + imageMarginBottom);
 
                 // The image consumed the empty block's accumulated vertical spacing.
                 // Reset the block so the Vertical merge in startNewTextBlock doesn't

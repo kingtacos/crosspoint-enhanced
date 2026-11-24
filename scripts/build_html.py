@@ -165,10 +165,28 @@ def sanitize_identifier(name: str) -> str:
         sanitized = f"_{sanitized}"
     return sanitized
 
+_SCRIPT_MTIME = os.path.getmtime(os.path.join("scripts", "build_html.py")) if os.path.exists(os.path.join("scripts", "build_html.py")) else 0
+
 for root, _, files in os.walk(SRC_DIR):
     for file in files:
         if file.endswith(tuple(ASSET_SUFFIXES)):
             file_path = os.path.join(root, file)
+            suffix = ASSET_SUFFIXES[os.path.splitext(file)[1]]
+            base_name = sanitize_identifier(f"{os.path.splitext(file)[0]}{suffix}")
+            header_path = os.path.join(root, f"{base_name}.generated.h")
+
+            # Fast mtime skip: avoid re-minifying, re-gzipping, and touching .generated.h
+            # when inputs haven't changed (prevents redundant C++ recompiles).
+            if os.path.exists(header_path):
+                out_mtime = os.path.getmtime(header_path)
+                in_mtime = max(os.path.getmtime(file_path), _SCRIPT_MTIME)
+                if file.endswith(HTML_EXT):
+                    for sibling in files:
+                        if sibling.endswith(".html") or sibling.endswith(".inc"):
+                            in_mtime = max(in_mtime, os.path.getmtime(os.path.join(root, sibling)))
+                if out_mtime >= in_mtime:
+                    continue
+
             with open(file_path, "r", encoding="utf-8") as f:
                 content = f.read()
 
@@ -185,12 +203,6 @@ for root, _, files in os.walk(SRC_DIR):
             # mtime=0 keeps the output reproducible across builds
             # IMPORTANT: we don't use brotli because Firefox doesn't support brotli with insecured context (only supported on HTTPS)
             compressed = gzip.compress(processed.encode('utf-8'), compresslevel=9, mtime=0)
-
-            # Create valid C identifier from filename
-            # Use appropriate suffix based on file type
-            suffix = ASSET_SUFFIXES[os.path.splitext(file)[1]]
-            base_name = sanitize_identifier(f"{os.path.splitext(file)[0]}{suffix}")
-            header_path = os.path.join(root, f"{base_name}.generated.h")
 
             with open(header_path, "w", encoding="utf-8") as h:
                 h.write(HEADER_PREAMBLE)

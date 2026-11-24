@@ -1071,7 +1071,27 @@ if __name__ == "__main__":
 else:
     if "Import" in globals():
         Import("env")
-        main(
-            strip_unused=True,
-            builtin_langs=env.GetProjectOption("custom_i18n_builtin_langs", "all"),
-        )
+        _out_files = [
+            os.path.join("lib", "I18n", "I18nKeys.h"),
+            os.path.join("lib", "I18n", "I18nStrings.h"),
+            os.path.join("lib", "I18n", "I18nStrings.cpp"),
+        ]
+        _up_to_date = all(os.path.exists(p) for p in _out_files)
+        if _up_to_date:
+            _min_out = min(os.path.getmtime(p) for p in _out_files)
+            _check_inputs = [
+                os.path.join("scripts", "gen_i18n.py"),
+                "platformio.ini",
+            ]
+            _tdir = os.path.join("lib", "I18n", "translations")
+            if os.path.isdir(_tdir):
+                for _fn in os.listdir(_tdir):
+                    if _fn.endswith(".yml") or _fn.endswith(".yaml"):
+                        _check_inputs.append(os.path.join(_tdir, _fn))
+            if any(os.path.exists(p) and os.path.getmtime(p) > _min_out for p in _check_inputs):
+                _up_to_date = False
+        if not _up_to_date:
+            main(
+                strip_unused=True,
+                builtin_langs=env.GetProjectOption("custom_i18n_builtin_langs", "all"),
+            )
