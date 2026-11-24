@@ -146,23 +146,17 @@ void KeyboardEntryActivity::onEnter() {
   cursorMode = false;
   togglePos = false;
   passwordVisible = false;
-  selRow = 0;
-  selCol = 0;
+  selRow = (inputType == InputType::Text) ? 1 : 2;
+  selCol = 4;
   delPressCount = 0;
   hintVisible = false;
   hintShowTime = 0;
-  // Default to Quadrant Fast-Type on non-touch button devices (except URL fields
-  // which benefit from the URL snippet panel); Hold Down toggles to QWERTY anytime.
-  quadrantMode = !mappedInput.hasTouch() && inputType != InputType::Url;
-  quadDepth = 0;
-  quadB0 = 0;
-  quadB1 = 0;
-  quadB2 = 0;
-  quadShifted = false;
-  quadBackHeld = false;
-  quadBackLongHandled = false;
-  quadFirstRenderDone = false;
-  quadTextChanged = true;
+  backHeld = false;
+  backLongHandled = false;
+  firstRenderDone = false;
+  lastRenderedTextHash = 0;
+  lastRenderedCursorPos = 0;
+  lastRenderedCursorMode = false;
   rightHeld = false;
   rightLongHandled = false;
   savedCursorPos = 0;
@@ -182,7 +176,7 @@ const fui::KeyboardLayout& KeyboardEntryActivity::currentLayout() const {
     if (urlPanel) return URL_SNIPPET_LAYOUT;
     return shifted ? URL_SHIFT_LAYOUT : URL_LAYOUT;
   }
-  return fui::builtinKeyboardLayout(layoutId, shifted, false, /*numberRow=*/true, showLangKey);
+  return fui::builtinKeyboardLayout(layoutId, shifted, false, /*numberRow=*/inputType != InputType::Text, showLangKey);
 }
 
 const fui::KeyboardKey* KeyboardEntryActivity::selectedKey() const {
@@ -551,322 +545,7 @@ fui::Rect KeyboardEntryActivity::keyboardRect() const {
                    static_cast<int16_t>(hasTouch ? pageHeight - y : height)};
 }
 
-void KeyboardEntryActivity::insertQuadChar(char c) {
-  if (quadShifted && c >= 'a' && c <= 'z') {
-    c = static_cast<char>(c - 'a' + 'A');
-  }
-  char buf[2] = {c, '\0'};
-  insertUtf8(buf);
-  quadDepth = 0;
-  quadTextChanged = true;
-}
-
-bool KeyboardEntryActivity::handleQuadrantLoop() {
-  if (!quadrantMode) return false;
-
-  // Direction table for Quadrant Fast-Type:
-  // Level 0: UP=A-G, LEFT=H-N, RIGHT=O-U, DOWN=V-Z/0-9
-  // Level 1: splits each 7-letter group into (2, 2, 2, 1-direct)
-  // Level 2: picks exact letter from the pair (LEFT/UP = first, RIGHT/DOWN = second)
-  //          or splits 0-9 into 4 triples -> Level 3 picks exact char.
-  auto handleDir = [&](const uint8_t dir) {
-    if (quadDepth == 0) {
-      quadB0 = dir;
-      quadDepth = 1;
-      quadTextChanged = false;
-      requestUpdate();
-      return;
-    }
-    if (quadDepth == 1) {
-      // Single-letter direct leaves at Level 1 (2 taps total!):
-      if (quadB0 == 0 && dir == 3) { insertQuadChar('g'); requestUpdate(); return; }
-      if (quadB0 == 1 && dir == 3) { insertQuadChar('n'); requestUpdate(); return; }
-      if (quadB0 == 2 && dir == 3) { insertQuadChar('u'); requestUpdate(); return; }
-      if (quadB0 == 3 && dir == 2) { insertQuadChar('z'); requestUpdate(); return; }
-      quadB1 = dir;
-      quadDepth = 2;
-      quadTextChanged = false;
-      requestUpdate();
-      return;
-    }
-    if (quadDepth == 2) {
-      if (quadB0 == 3 && quadB1 == 3) {
-        // 0-9 / punctuation branch -> Level 3 triple
-        quadB2 = dir;
-        quadDepth = 3;
-        quadTextChanged = false;
-        requestUpdate();
-        return;
-      }
-      // 2-letter pair: LEFT(1) or UP(0) -> first letter; RIGHT(2) or DOWN(3) -> second letter
-      static constexpr char PAIRS[4][3][2] = {
-          {{'a', 'b'}, {'c', 'd'}, {'e', 'f'}},
-          {{'h', 'i'}, {'j', 'k'}, {'l', 'm'}},
-          {{'o', 'p'}, {'q', 'r'}, {'s', 't'}},
-          {{'v', 'w'}, {'x', 'y'}, {'z', 'z'}},
-      };
-      const char ch = PAIRS[quadB0][quadB1][(dir == 2 || dir == 3) ? 1 : 0];
-      insertQuadChar(ch);
-      requestUpdate();
-      return;
-    }
-    if (quadDepth == 3) {
-      // 0-9 / punctuation triples: LEFT(1)=0, UP(0)=1, RIGHT(2)=2, DOWN(3)=back
-      if (dir == 3) {
-        quadDepth = 2;
-        quadTextChanged = false;
-        requestUpdate();
-        return;
-      }
-      static constexpr char NUMS[4][3] = {
-          {'0', '1', '2'},
-          {'3', '4', '5'},
-          {'6', '7', '8'},
-          {'9', '.', '-'},
-      };
-      const int idx = (dir == 1) ? 0 : (dir == 0 ? 1 : 2);
-      insertQuadChar(NUMS[quadB2][idx]);
-      requestUpdate();
-      return;
-    }
-  };
-
-  // Up: short press = dir 0; long press at Level 0 = toggle abc/ABC
-  if (mappedInput.wasPressed(MappedInputManager::Button::Up)) {
-    upHeld = true;
-    upLongHandled = false;
-  }
-  if (upHeld && !upLongHandled && mappedInput.isPressed(MappedInputManager::Button::Up) &&
-      mappedInput.getHeldTime() > LONG_PRESS_MS) {
-    upLongHandled = true;
-    if (quadDepth == 0) {
-      quadShifted = !quadShifted;
-      quadTextChanged = false;
-      requestUpdate();
-    }
-  }
-  if (mappedInput.wasReleased(MappedInputManager::Button::Up)) {
-    if (upHeld && !upLongHandled) handleDir(0);
-    upHeld = false;
-    upLongHandled = false;
-  }
-
-  // Down: short press = dir 3; long press at Level 0 = toggle Classic QWERTY
-  if (mappedInput.wasPressed(MappedInputManager::Button::Down)) {
-    downHeld = true;
-    downLongHandled = false;
-  }
-  if (downHeld && !downLongHandled && mappedInput.isPressed(MappedInputManager::Button::Down) &&
-      mappedInput.getHeldTime() > LONG_PRESS_MS) {
-    downLongHandled = true;
-    if (quadDepth == 0) {
-      quadrantMode = false;
-      selRow = 2;
-      selCol = 4;
-      quadFirstRenderDone = false;
-      requestUpdate();
-      return true;
-    }
-  }
-  if (mappedInput.wasReleased(MappedInputManager::Button::Down)) {
-    if (downHeld && !downLongHandled) handleDir(3);
-    downHeld = false;
-    downLongHandled = false;
-  }
-
-  // Left / Right: instant dir 1 / dir 2 on release
-  if (mappedInput.wasReleased(MappedInputManager::Button::Left)) {
-    handleDir(1);
-    return true;
-  }
-  if (mappedInput.wasReleased(MappedInputManager::Button::Right)) {
-    handleDir(2);
-    return true;
-  }
-
-  // Confirm: short press = Space (at Level 0) or Space + reset; long press = Submit (OK)!
-  if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
-    confirmHeld = true;
-    confirmLongHandled = false;
-  }
-  if (confirmHeld && !confirmLongHandled && mappedInput.isPressed(MappedInputManager::Button::Confirm) &&
-      mappedInput.getHeldTime() > LONG_PRESS_MS) {
-    confirmLongHandled = true;
-    onComplete(text);
-    return true;
-  }
-  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
-    if (confirmHeld && !confirmLongHandled) {
-      if (!text.empty()) {
-        insertUtf8(" ");
-        quadDepth = 0;
-        quadTextChanged = true;
-        requestUpdate();
-      }
-    }
-    confirmHeld = false;
-    confirmLongHandled = false;
-  }
-
-  // Back: at Level > 0 steps back up the tree; at Level 0 short press = Backspace (or exit if empty),
-  // long press = Cancel/Exit immediately.
-  if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
-    quadBackHeld = true;
-    quadBackLongHandled = false;
-  }
-  if (quadBackHeld && !quadBackLongHandled && mappedInput.isPressed(MappedInputManager::Button::Back) &&
-      mappedInput.getHeldTime() > LONG_PRESS_MS) {
-    quadBackLongHandled = true;
-    onCancel();
-    return true;
-  }
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
-    if (quadBackHeld && !quadBackLongHandled) {
-      if (quadDepth > 0) {
-        --quadDepth;
-        quadTextChanged = false;
-        requestUpdate();
-      } else if (backspaceUtf8()) {
-        quadTextChanged = true;
-        requestUpdate();
-      } else {
-        onCancel();
-      }
-    }
-    quadBackHeld = false;
-    quadBackLongHandled = false;
-  }
-
-  return true;
-}
-
-void KeyboardEntryActivity::renderQuadrantKeyboard(const fui::Rect& keysRect) {
-  auto fmtLabel = [&](const char* lower, const char* upper) -> const char* {
-    return quadShifted ? upper : lower;
-  };
-
-  const char* upLbl = "";
-  const char* leftLbl = "";
-  const char* rightLbl = "";
-  const char* downLbl = "";
-  const char* centerLbl = "";
-
-  if (quadDepth == 0) {
-    upLbl = fmtLabel("a b c d e f g", "A B C D E F G");
-    leftLbl = fmtLabel("h i j k l m n", "H I J K L M N");
-    rightLbl = fmtLabel("o p q r s t u", "O P Q R S T U");
-    downLbl = fmtLabel("v w x y z  0-9", "V W X Y Z  0-9");
-    centerLbl = text.empty() ? "Hold OK: Done" : "OK: Space  |  Hold: Done";
-  } else if (quadDepth == 1) {
-    if (quadB0 == 0) {
-      upLbl = fmtLabel("a  b", "A  B");
-      leftLbl = fmtLabel("c  d", "C  D");
-      rightLbl = fmtLabel("e  f", "E  F");
-      downLbl = fmtLabel("g", "G");
-    } else if (quadB0 == 1) {
-      upLbl = fmtLabel("h  i", "H  I");
-      leftLbl = fmtLabel("j  k", "J  K");
-      rightLbl = fmtLabel("l  m", "L  M");
-      downLbl = fmtLabel("n", "N");
-    } else if (quadB0 == 2) {
-      upLbl = fmtLabel("o  p", "O  P");
-      leftLbl = fmtLabel("q  r", "Q  R");
-      rightLbl = fmtLabel("s  t", "S  T");
-      downLbl = fmtLabel("u", "U");
-    } else {
-      upLbl = fmtLabel("v  w", "V  W");
-      leftLbl = fmtLabel("x  y", "X  Y");
-      rightLbl = fmtLabel("z", "Z");
-      downLbl = "0 - 9  . -";
-    }
-    centerLbl = "Back: Groups";
-  } else if (quadDepth == 2) {
-    if (quadB0 == 3 && quadB1 == 3) {
-      upLbl = "0  1  2";
-      leftLbl = "3  4  5";
-      rightLbl = "6  7  8";
-      downLbl = "9  .  -";
-      centerLbl = "Pick group";
-    } else {
-      static constexpr const char* PAIR_L[4][3][2] = {
-          {{"a", "b"}, {"c", "d"}, {"e", "f"}},
-          {{"h", "i"}, {"j", "k"}, {"l", "m"}},
-          {{"o", "p"}, {"q", "r"}, {"s", "t"}},
-          {{"v", "w"}, {"x", "y"}, {"z", "z"}},
-      };
-      static constexpr const char* PAIR_U[4][3][2] = {
-          {{"A", "B"}, {"C", "D"}, {"E", "F"}},
-          {{"H", "I"}, {"J", "K"}, {"L", "M"}},
-          {{"O", "P"}, {"Q", "R"}, {"S", "T"}},
-          {{"V", "W"}, {"X", "Y"}, {"Z", "Z"}},
-      };
-      leftLbl = quadShifted ? PAIR_U[quadB0][quadB1][0] : PAIR_L[quadB0][quadB1][0];
-      rightLbl = quadShifted ? PAIR_U[quadB0][quadB1][1] : PAIR_L[quadB0][quadB1][1];
-      upLbl = leftLbl;
-      downLbl = rightLbl;
-      centerLbl = "< Left   |   Right >";
-    }
-  } else {
-    static constexpr const char* NUM_LBL[4][3] = {
-        {"0", "1", "2"},
-        {"3", "4", "5"},
-        {"6", "7", "8"},
-        {"9", ".", "-"},
-    };
-    leftLbl = NUM_LBL[quadB2][0];
-    upLbl = NUM_LBL[quadB2][1];
-    rightLbl = NUM_LBL[quadB2][2];
-    downLbl = "Back";
-    centerLbl = "Pick digit";
-  }
-
-  const int pad = 12;
-  const int gap = 10;
-  const int rx = keysRect.x + pad;
-  const int rw = keysRect.width - 2 * pad;
-  const int rh = keysRect.height;
-  const int boxH = std::max(46, (rh - gap * 3 - 26) / 3);
-  const int halfW = (rw - gap) / 2;
-
-  auto drawBox = [&](int x, int y, int w, int h, const char* dirHint, const char* label, bool emphasized) {
-    if (emphasized) {
-      renderer.fillRoundedRect(x, y, w, h, 10, Color::Black);
-    } else {
-      renderer.fillRoundedRect(x, y, w, h, 10, Color::White);
-      renderer.drawRect(x, y, w, h, true);
-      renderer.drawRect(x + 1, y + 1, w - 2, h - 2, true);
-    }
-    const bool textColor = !emphasized;
-    const int dirY = y + 6;
-    renderer.drawText(SMALL_FONT_ID, x + 10, dirY, dirHint, textColor);
-    const int lblW = renderer.getTextWidth(UI_12_FONT_ID, label, EpdFontFamily::BOLD);
-    const int lblH = renderer.getLineHeight(UI_12_FONT_ID);
-    const int lblX = x + std::max(8, (w - lblW) / 2);
-    const int lblY = y + (h - lblH) / 2 + 6;
-    renderer.drawText(UI_12_FONT_ID, lblX, lblY, label, textColor, EpdFontFamily::BOLD);
-  };
-
-  const int topY = keysRect.y + 4;
-  const int midY = topY + boxH + gap;
-  const int botY = midY + boxH + gap;
-  const bool bigSingle = (quadDepth >= 2 && !(quadB0 == 3 && quadB1 == 3 && quadDepth == 2));
-
-  // UP box (full width)
-  drawBox(rx, topY, rw, boxH, "UP", upLbl, false);
-  // LEFT and RIGHT boxes (side by side)
-  drawBox(rx, midY, halfW, boxH, "LEFT", leftLbl, bigSingle);
-  drawBox(rx + halfW + gap, midY, halfW, boxH, "RIGHT", rightLbl, bigSingle);
-  // DOWN box (full width)
-  drawBox(rx, botY, rw, boxH, "DOWN", downLbl, false);
-
-  // Center status strip
-  const int tipY = botY + boxH + 6;
-  const int tipW = renderer.getTextWidth(SMALL_FONT_ID, centerLbl);
-  renderer.drawText(SMALL_FONT_ID, rx + std::max(0, (rw - tipW) / 2), tipY, centerLbl, true);
-}
-
 void KeyboardEntryActivity::loop() {
-  if (handleQuadrantLoop()) return;
   int tx = 0;
   int ty = 0;
 
@@ -1038,6 +717,11 @@ void KeyboardEntryActivity::loop() {
     if (!selectedDel && clearAllOrAltOnSelected()) {
       requestUpdate();
       confirmLongHandled = true;
+    } else if (!selectedDel && !cursorMode) {
+      // Long-press Confirm on any normal letter submits immediately (no crawling to OK!).
+      confirmLongHandled = true;
+      onComplete(text);
+      return;
     }
   }
 
@@ -1054,8 +738,28 @@ void KeyboardEntryActivity::loop() {
     confirmLongHandled = false;
   }
 
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+  // Short-press Back = Backspace when text is non-empty (Cancel when empty);
+  // Long-press Back = Cancel/Exit immediately.
+  if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+    backHeld = true;
+    backLongHandled = false;
+  }
+  if (backHeld && !backLongHandled && mappedInput.isPressed(MappedInputManager::Button::Back) &&
+      mappedInput.getHeldTime() > LONG_PRESS_MS) {
+    backLongHandled = true;
     onCancel();
+    return;
+  }
+  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    if (backHeld && !backLongHandled) {
+      if (backspaceUtf8()) {
+        requestUpdate();
+      } else {
+        onCancel();
+      }
+    }
+    backHeld = false;
+    backLongHandled = false;
   }
 
   if (hintVisible && !cursorMode && millis() - hintShowTime > 4000) {
@@ -1300,23 +1004,6 @@ void KeyboardEntryActivity::render(RenderLock&&) {
     }
   }
 
-  if (quadrantMode) {
-    renderQuadrantKeyboard(keysRect);
-    const auto labels = mappedInput.mapLabels(quadDepth > 0 ? tr(STR_BACK) : "Del", "Space/OK",
-                                              quadShifted ? "ABC" : "abc", "Hold:QWERTY");
-    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-    if (quadFirstRenderDone && !quadTextChanged) {
-      // Partial-window refresh of ONLY the compass area when stepping through groups!
-      renderer.displayWindow(0, keysRect.y, renderer.getScreenWidth(),
-                             std::max(0, renderer.getScreenHeight() - keysRect.y));
-    } else {
-      renderer.displayBuffer(HalDisplay::FAST_REFRESH);
-    }
-    quadFirstRenderDone = true;
-    quadTextChanged = false;
-    return;
-  }
-
   // The FreeInkUI keyboard draws the keys and registers their hit rects into
   // `interactions`; loop() (the main task) routes touch snapshots against
   // that table via TouchHoldRouter, which reads the published generation
@@ -1357,12 +1044,26 @@ void KeyboardEntryActivity::render(RenderLock&&) {
   interactions.publish();
   interactionsReady = true;
 
-  const auto labels = mappedInput.mapLabels(tr(STR_BACK), tr(STR_SELECT), tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT));
+  const auto labels = mappedInput.mapLabels(text.empty() ? tr(STR_BACK) : "Del", "Type/Hold:OK", tr(STR_DIR_LEFT),
+                                            tr(STR_DIR_RIGHT));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 
   GUI.drawSideButtonHints(renderer, ">", "<");
 
-  renderer.displayBuffer();
+  const size_t textHash = std::hash<std::string>{}(text);
+  const bool kbOnlyMove = firstRenderDone && !hintVisible && !cursorMode && !lastRenderedCursorMode &&
+                          textHash == lastRenderedTextHash && cursorPos == lastRenderedCursorPos;
+  if (kbOnlyMove) {
+    // Hardware partial-window refresh of ONLY the keyboard band when moving the cursor.
+    renderer.displayWindow(0, kbRect.y, renderer.getScreenWidth(),
+                           std::max(0, renderer.getScreenHeight() - kbRect.y));
+  } else {
+    renderer.displayBuffer();
+  }
+  firstRenderDone = true;
+  lastRenderedTextHash = textHash;
+  lastRenderedCursorPos = cursorPos;
+  lastRenderedCursorMode = cursorMode;
 }
 
 void KeyboardEntryActivity::onComplete(std::string text) {
