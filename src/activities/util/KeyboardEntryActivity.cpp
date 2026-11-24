@@ -217,9 +217,49 @@ void KeyboardEntryActivity::clampSelection() {
 void KeyboardEntryActivity::moveSelectionRow(const int delta) {
   const fui::KeyboardLayout& layout = currentLayout();
   if (layout.rowCount == 0) return;
+  const int prevRow = selRow;
+  const int prevCol = selCol;
   const int oldCols = selRow < layout.rowCount ? layout.rows[selRow].count : 1;
   selRow = (selRow + delta + layout.rowCount) % layout.rowCount;
   const int newCols = layout.rows[selRow].count;
+
+  // Smart bottom-row prediction: when moving DOWN onto the bottom action row
+  // (from a letter/symbol row), pick the most likely action key (Space, OK, or
+  // 123) based on what's been typed and which side of the keyboard you came from.
+  if (delta > 0 && prevRow != layout.rowCount - 1 && selRow == layout.rowCount - 1 && !mappedInput.hasTouch()) {
+    int16_t targetKey = 0;
+    if (prevCol > 0) {  // keep col 0 mapped to far-left (123/Shift) when intentional
+      const bool hasText = !text.empty();
+      const bool endsWithSpace = hasText && text.back() == ' ';
+      const bool hasSpace = hasText && text.find(' ') != std::string::npos;
+      if (!hasText) {
+        targetKey = fui::QWERTY_KEY_MODE;
+      } else if (endsWithSpace) {
+        // Already typed a space — avoid double-space; submit is the best next action.
+        targetKey = fui::QWERTY_KEY_ENTER;
+      } else if (prevCol >= oldCols - 1) {
+        targetKey = fui::QWERTY_KEY_ENTER;
+      } else if (hasSpace && prevCol * 2 >= oldCols) {
+        // Multi-word query + right half -> OK; left/center -> Space for another word.
+        targetKey = fui::QWERTY_KEY_ENTER;
+      } else if (!hasSpace && prevCol * 3 >= oldCols * 2) {
+        // Single-word query + right third -> OK; otherwise Space.
+        targetKey = fui::QWERTY_KEY_ENTER;
+      } else {
+        targetKey = fui::QWERTY_KEY_SPACE;
+      }
+    }
+    if (targetKey != 0) {
+      for (int c = 0; c < newCols; c++) {
+        if (layout.rows[selRow].keys[c].value == targetKey) {
+          selCol = c;
+          clampSelection();
+          return;
+        }
+      }
+    }
+  }
+
   // Proportional column mapping keeps vertical travel intuitive between rows
   // of different key counts (e.g. a 10-key letter row over a 6-key bottom row).
   if (oldCols > 0 && newCols > 0 && oldCols != newCols) {
