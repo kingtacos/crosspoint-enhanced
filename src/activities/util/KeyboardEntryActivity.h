@@ -104,6 +104,23 @@ class KeyboardEntryActivity : public Activity {
   bool hintVisible = false;
   unsigned long hintShowTime = 0;
 
+  // Quadrant Fast-Type mode (default on non-touch button devices like Xteink X4):
+  // 4-direction compass picker — every letter A-Z is 2-3 taps with zero cursor crawling.
+  bool quadrantMode = false;
+  uint8_t quadDepth = 0;
+  uint8_t quadB0 = 0;
+  uint8_t quadB1 = 0;
+  uint8_t quadB2 = 0;
+  bool quadShifted = false;
+  bool quadBackHeld = false;
+  bool quadBackLongHandled = false;
+  bool quadFirstRenderDone = false;
+  bool quadTextChanged = true;
+
+  bool handleQuadrantLoop();
+  void renderQuadrantKeyboard(const freeink::ui::Rect& keysRect);
+  void insertQuadChar(char c);
+
   void onComplete(std::string text);
   void onCancel();
   bool cursorPositionFromPoint(int x, int y, size_t& position) const;
