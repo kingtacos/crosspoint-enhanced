@@ -465,6 +465,24 @@ class GfxRenderer {
     bool active_ = false;
   };
 
+  // Temporarily redirect drawing calls into a caller-owned off-screen 48 KB
+  // shadow buffer without disturbing the live framebuffer (used for background
+  // next-page pre-rendering).
+  class FrameBufferRedirect {
+   public:
+    FrameBufferRedirect(GfxRenderer& renderer, uint8_t* target)
+        : renderer_(renderer), saved_(renderer.frameBuffer) {
+      if (target) renderer_.frameBuffer = target;
+    }
+    ~FrameBufferRedirect() { renderer_.frameBuffer = saved_; }
+    FrameBufferRedirect(const FrameBufferRedirect&) = delete;
+    FrameBufferRedirect& operator=(const FrameBufferRedirect&) = delete;
+
+   private:
+    GfxRenderer& renderer_;
+    uint8_t* saved_;
+  };
+
   // Low level functions
   uint8_t* getFrameBuffer() const;
   size_t getBufferSize() const;

@@ -142,9 +142,39 @@ class EpubReaderActivity final : public ReaderActivity {
   // back as soon as a button is down, so a short press is seen before more pages are built.
   void backgroundBuildTick();
   void predecodeNextPageImageTick();
+  void prerenderNextPageTick();
+  void prebuildNextChapterTick();
   int lastPredecodedSpine = -1;
   int lastPredecodedPage = -1;
   int consecutiveImagePages = 0;
+
+  // Double-buffered next-page shadow cache: pre-renders page N+1 into a 48 KB
+  // off-screen buffer while idle so Next Page turns blit straight to the panel
+  // in < 1 ms (0 ms SD read / glyph rasterization).
+  struct NextPageCache {
+    int spineIndex = -1;
+    int pageIndex = -1;
+    uint8_t orientation = 0;
+    int fontId = -1;
+    bool textAA = false;
+    bool bookmarked = false;
+    uint8_t screenMargin = 0;
+    std::unique_ptr<Page> page;
+    std::unique_ptr<uint8_t[]> bwBuf;
+    void invalidate(bool freeBuf = false) {
+      spineIndex = -1;
+      pageIndex = -1;
+      page.reset();
+      if (freeBuf) bwBuf.reset();
+    }
+  } nextPageCache_;
+
+  // Background next-chapter pre-indexer: quietly builds spine+1 when the user
+  // reaches the final 2 pages of the current chapter for 0 ms chapter turns.
+  std::unique_ptr<Section> nextChapterSection;
+  int nextChapterSpine = -1;
+  int nextChapterFailedSpine = -1;
+  ReaderRenderSpec nextChapterSpec{};
   bool anyButtonPressed() const;
   // A background build failed in this spine. The error would likely recur, so from then on the
   // spine is built only as far as the reader goes; pages from earlier build steps stay readable.
@@ -218,7 +248,7 @@ class EpubReaderActivity final : public ReaderActivity {
   void restoreSavedPosition();
 
   void renderContents(std::unique_ptr<Page> page, int orientedMarginTop, int orientedMarginRight,
-                      int orientedMarginBottom, int orientedMarginLeft);
+                      int orientedMarginBottom, int orientedMarginLeft, bool preRenderedBw = false);
   void drawClippingHighlights(const Page& page, int fontId, int orientedMarginTop, int orientedMarginLeft) const;
   void renderStatusBar() const;
   float emaPageTurnMs = 45000.0f;  // rolling reading pace (ms/page) for chapter time-left estimate
