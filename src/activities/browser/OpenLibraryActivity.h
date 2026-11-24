@@ -94,7 +94,5 @@ class OpenLibraryActivity final : public CatalogActivity {
   std::string fetchWorkSynopsis(const std::string& workKey);
   void ensureLibgenMirrors(bool forceRefresh = false);
   void downloadBook(Book book);
-  std::string findLibgenMd5ForBook(const Book& book, std::string& matchedMirror);
-  std::string searchLibgenMirrorForEpub(const std::string& mirror, const std::string& query, const Book& book);
-  std::string resolveLibgenGetUrl(const std::string& mirror, const std::string& md5);
+  std::string resolveLibgenDownloadUrl(const Book& book);
 };

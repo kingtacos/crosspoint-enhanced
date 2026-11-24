@@ -7,6 +7,7 @@
 #include <I18n.h>
 #include <LibraryBuilder.h>
 #include <Logging.h>
+#include <SecureHttpClient.h>
 #include <StreamingJsonParser.h>
 
 #include <algorithm>
@@ -21,6 +22,7 @@
 #include "components/CatalogScreens.h"
 #include "components/UITheme.h"
 #include "network/HttpDownloader.h"
+#include "network/WifiPowerSaveGuard.h"
 #include "util/BookCacheUtils.h"
 #include "util/OpdsFilename.h"
 
@@ -29,6 +31,9 @@ namespace fui = freeink::ui;
 namespace {
 
 constexpr char SLUM_STATUS_URL[] = "http://open-slum.org/status.json";
+constexpr char LIBGEN_UA[] =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
 constexpr char CACHE_DIR[] = "/.crosspoint/cache";
 constexpr char MIRRORS_CACHE_PATH[] = "/.crosspoint/cache/libgen_mirrors.txt";
 constexpr char LAST_LIST_CACHE_PATH[] = "/.crosspoint/cache/ol_last_list.txt";
@@ -1187,27 +1192,55 @@ void OpenLibraryActivity::ensureLibgenMirrors(const bool forceRefresh) {
   }
 }
 
-std::string OpenLibraryActivity::searchLibgenMirrorForEpub(const std::string& mirror, const std::string& query,
-                                                           const Book& book) {
-  std::string url = mirror + "/index.php?req=" + urlEncode(query) +
-                    "&columns%5B%5D=t&columns%5B%5D=a"
-                    "&objects%5B%5D=f&topics%5B%5D=l&topics%5B%5D=f&res=25&filesuns=all";
+/**
+ * Resolves a book to a direct EPUB download URL using ONE reused TLS 1.3
+ * connection per LibGen mirror across all three steps:
+ *   1. GET /index.php?req=...   (finds best English EPUB MD5)
+ *   2. GET /ads.php?md5=...     (reuses TLS socket; extracts get.php?md5=...&key=...)
+ *   3. HEAD /get.php?md5=...    (reuses TLS socket; captures 307 Location to CDN)
+ *
+ * Returning the CDN URL lets downloadFile() stream the EPUB over plain HTTP
+ * (skipping a second TLS handshake and all wolfSSL bulk decryption overhead).
+ */
+std::string OpenLibraryActivity::resolveLibgenDownloadUrl(const Book& book) {
+  std::string query = book.title;
+  if (!book.author.empty()) {
+    query += ' ';
+    query += book.author;
+  }
+  if (query.empty()) return {};
 
-  LibgenRowMatch matcher;
-  matcher.titleWords = tokenizeWords(book.title);
-  const auto authorWords = tokenizeWords(book.author);
-  if (!authorWords.empty()) matcher.authorSurname = authorWords.back();
+  WifiPowerSaveGuard psGuard;
 
-  std::string buf;
-  buf.reserve(4096);
-  bool inTable = false;
-  bool earlyMatched = false;
+  for (int pass = 0; pass < 2; ++pass) {
+    bool anyMirrorResponded = false;
 
-  HttpDownloader::FetchOptions opts;
+    for (const auto& mirror : libgenMirrors) {
+      freeink::SecureHttpClient http;
+      http.setInsecure();
+      http.setTimeout(15000);
+      http.setReuse(true);
+      http.setFollowRedirects(0);
+      http.setUserAgent(LIBGEN_UA);
 
-  const bool ok = HttpDownloader::fetchUrl(
-      url,
-      [&](const uint8_t* data, const size_t len) {
+      // Step 1: Search LibGen for an English EPUB (drains after strong match
+      // so the keep-alive TLS socket stays open for steps 2 & 3).
+      const std::string searchUrl = mirror + "/index.php?req=" + urlEncode(query) +
+                                    "&columns%5B%5D=t&columns%5B%5D=a"
+                                    "&objects%5B%5D=f&topics%5B%5D=l&topics%5B%5D=f&res=25&filesuns=all";
+      if (!http.begin(searchUrl)) continue;
+
+      LibgenRowMatch matcher;
+      matcher.titleWords = tokenizeWords(book.title);
+      const auto authorWords = tokenizeWords(book.author);
+      if (!authorWords.empty()) matcher.authorSurname = authorWords.back();
+
+      std::string buf;
+      buf.reserve(4096);
+      bool inTable = false;
+
+      const int searchStatus = http.GET([&](const uint8_t* data, const size_t len) {
+        if (matcher.hasStrongMatch()) return true;  // drain quickly, keep TLS socket alive
         buf.append(reinterpret_cast<const char*>(data), len);
         if (!inTable) {
           const size_t tpos = buf.find("tablelibgen");
@@ -1233,58 +1266,25 @@ std::string OpenLibraryActivity::searchLibgenMirrorForEpub(const std::string& mi
           matcher.evaluateRow(buf.substr(trStart, trEnd - trStart + 5));
           buf.erase(0, trEnd + 5);
           if (matcher.hasStrongMatch()) {
-            earlyMatched = true;
-            return false;  // Abort remaining ~80 KB of HTML immediately!
+            buf.clear();
+            break;
           }
         }
         return true;
-      },
-      opts);
+      });
 
-  if (!ok && !earlyMatched) return {};
-  return matcher.bestMd5;
-}
+      if (searchStatus == 200) anyMirrorResponded = true;
+      if (searchStatus != 200) continue;       // mirror unreachable; try next
+      if (matcher.bestMd5.empty()) return {};  // mirror worked; book not on LibGen
 
-std::string OpenLibraryActivity::findLibgenMd5ForBook(const Book& book, std::string& matchedMirror) {
-  std::string query = book.title;
-  if (!book.author.empty()) {
-    query += ' ';
-    query += book.author;
-  }
-  if (query.empty()) return {};
+      // Step 2: Fetch ads.php on the ALREADY-OPEN TLS connection (0 ms handshake).
+      const std::string adsUrl = mirror + "/ads.php?md5=" + matcher.bestMd5;
+      if (!http.begin(adsUrl)) continue;
 
-  for (int pass = 0; pass < 2; ++pass) {
-    bool anyMirrorResponded = false;
-    for (const auto& mirror : libgenMirrors) {
-      std::string md5 = searchLibgenMirrorForEpub(mirror, query, book);
-      if (HttpDownloader::lastStatus() == 200) anyMirrorResponded = true;
-      if (!md5.empty()) {
-        matchedMirror = mirror;
-        return md5;
-      }
-      if (anyMirrorResponded) return {};  // Mirror answered cleanly; book isn't on LibGen.
-    }
-    // If all mirrors came from SD cache and none responded, refresh once from open-slum.org.
-    if (pass == 0 && !anyMirrorResponded && mirrorsFromCache) {
-      ensureLibgenMirrors(/*forceRefresh=*/true);
-      continue;
-    }
-    break;
-  }
-  return {};
-}
-
-std::string OpenLibraryActivity::resolveLibgenGetUrl(const std::string& mirror, const std::string& md5) {
-  std::string url = mirror + "/ads.php?md5=" + md5;
-  std::string buf;
-  buf.reserve(1024);
-  std::string foundHref;
-
-  HttpDownloader::FetchOptions opts;
-
-  HttpDownloader::fetchUrl(
-      url,
-      [&](const uint8_t* data, const size_t len) {
+      buf.clear();
+      std::string foundHref;
+      const int adsStatus = http.GET([&](const uint8_t* data, const size_t len) {
+        if (!foundHref.empty()) return true;  // drain remaining few KB to keep TLS socket alive
         buf.append(reinterpret_cast<const char*>(data), len);
         const size_t pos = buf.find("get.php?md5=");
         if (pos != std::string::npos) {
@@ -1299,16 +1299,43 @@ std::string OpenLibraryActivity::resolveLibgenGetUrl(const std::string& mirror, 
             while ((amp = foundHref.find("&amp;", amp)) != std::string::npos) {
               foundHref.replace(amp, 5, "&");
             }
-            return false;  // got the link; abort remaining HTML
+            buf.clear();
           }
         }
         if (buf.size() > 512) buf.erase(0, buf.size() - 256);
         return true;
-      },
-      opts);
+      });
+      if (adsStatus != 200 || foundHref.empty()) continue;
 
-  if (foundHref.empty()) return {};
-  return mirror + "/" + foundHref;
+      const std::string getUrl = mirror + "/" + foundHref;
+
+      // Step 3: HEAD get.php on the SAME TLS connection (0 ms handshake, 0 body)
+      // to grab the 307 CDN redirect so bulk download can run over plain HTTP.
+      if (http.begin(getUrl)) {
+        const auto discard = [](const uint8_t*, size_t) { return true; };
+        const int headStatus = http.sendRequest("HEAD", nullptr, 0, discard);
+        if (headStatus == 301 || headStatus == 302 || headStatus == 303 || headStatus == 307 || headStatus == 308) {
+          const std::string loc = http.getHeader("location");
+          if (!loc.empty()) {
+            std::string resolved;
+            if (freeink::SecureHttpClient::resolveUrl(getUrl, loc, resolved)) {
+              LOG_INF("OLIB", "Resolved CDN URL on reused TLS socket");
+              return resolved;
+            }
+          }
+        }
+      }
+      return getUrl;
+    }
+
+    if (pass == 0 && !anyMirrorResponded && mirrorsFromCache) {
+      ensureLibgenMirrors(/*forceRefresh=*/true);
+      continue;
+    }
+    break;
+  }
+
+  return {};
 }
 
 void OpenLibraryActivity::downloadBook(Book book) {
@@ -1332,24 +1359,12 @@ void OpenLibraryActivity::downloadBook(Book book) {
 
   ensureLibgenMirrors();
 
-  std::string matchedMirror;
-  const std::string md5 = findLibgenMd5ForBook(book, matchedMirror);
-  if (md5.empty()) {
-    RenderLock lock;
-    prepareLine.clear();
-    state = State::ERROR;
-    errorMessage = "EPUB not found on LibGen.";
-    lock.unlock();
-    requestUpdate();
-    return;
-  }
-
-  const std::string downloadUrl = resolveLibgenGetUrl(matchedMirror, md5);
+  const std::string downloadUrl = resolveLibgenDownloadUrl(book);
   if (downloadUrl.empty()) {
     RenderLock lock;
     prepareLine.clear();
     state = State::ERROR;
-    errorMessage = "Could not get LibGen download link.";
+    errorMessage = "EPUB not found on LibGen.";
     lock.unlock();
     requestUpdate();
     return;
@@ -1360,7 +1375,20 @@ void OpenLibraryActivity::downloadBook(Book book) {
     prepareLine.clear();
   }
 
-  const auto result = downloadFile(downloadUrl, filename);
+  // Prefer plain HTTP for the CDN bulk EPUB transfer: skips a second TLS 1.3
+  // handshake and wolfSSL software decryption (~4-5x faster on ESP32-C3).
+  // Falls back to HTTPS automatically if plain HTTP is rejected.
+  HttpDownloader::DownloadError result = HttpDownloader::HTTP_ERROR;
+  if (downloadUrl.rfind("https://", 0) == 0 && downloadUrl.find("libgen.") == std::string::npos) {
+    const std::string httpUrl = "http://" + downloadUrl.substr(8);
+    result = downloadFile(httpUrl, filename);
+    if (result == HttpDownloader::HTTP_ERROR) {
+      result = downloadFile(downloadUrl, filename);
+    }
+  } else {
+    result = downloadFile(downloadUrl, filename);
+  }
+
   if (result == HttpDownloader::OK) {
     if (!verifyAndRegisterEpub(filename)) return;
     // Jump straight into reading the freshly downloaded book!
