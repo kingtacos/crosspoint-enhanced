@@ -173,12 +173,7 @@ void renderRowsFromPxcSlot(GfxRenderer& renderer, int x, int y) {
     pw.beginRow(y + row);
     int colStart, colEnd;
     pw.bandColRange(x, pxcSlotWidth, colStart, colEnd);
-    for (int col = colStart; col < colEnd; col++) {
-      const int byteIdx = col >> 2;            // col / 4
-      const int bitShift = 6 - (col & 3) * 2;  // MSB first within byte
-      const uint8_t pixelValue = (rowBuffer[byteIdx] >> bitShift) & 0x03;
-      pw.writePixel(x + col, pixelValue);
-    }
+    pw.writeRowPacked2bpp(x, rowBuffer, colStart, colEnd);
   }
 }
 
@@ -269,13 +264,7 @@ bool renderFromCache(GfxRenderer& renderer, const std::string& cachePath, int x,
     // the active band; skip the rest instead of unpacking+clipping every pixel.
     int colStart, colEnd;
     pw.bandColRange(x, cachedWidth, colStart, colEnd);
-    for (int col = colStart; col < colEnd; col++) {
-      const int byteIdx = col >> 2;            // col / 4
-      const int bitShift = 6 - (col & 3) * 2;  // MSB first within byte
-      uint8_t pixelValue = (rowBuffer[byteIdx] >> bitShift) & 0x03;
-
-      pw.writePixel(x + col, pixelValue);
-    }
+    pw.writeRowPacked2bpp(x, rowBuffer, colStart, colEnd);
   }
 
   free(readBuffer);
@@ -294,6 +283,38 @@ bool ImageBlock::hasValidCache() const {
 
   uint16_t cachedWidth, cachedHeight;
   return readValidCacheHeader(cacheFile, width, height, cachedWidth, cachedHeight);
+}
+
+bool ImageBlock::precache(GfxRenderer& renderer) const {
+  if (width <= 0 || height <= 0 || imageFailedThisRender(imagePath) || hasValidCache()) {
+    return false;
+  }
+  if (!srcPath.empty() && extractFn && !Storage.exists(imagePath.c_str())) {
+    if (!extractFn(extractCtx, srcPath.c_str(), imagePath.c_str())) {
+      return false;
+    }
+  }
+  ImageToFramebufferDecoder* decoder = ImageDecoderFactory::getDecoder(imagePath);
+  if (!decoder) return false;
+
+  RenderConfig config;
+  config.x = 0;
+  config.y = 0;
+  config.maxWidth = width;
+  config.maxHeight = height;
+  config.useGrayscale = true;
+  config.useDithering = true;
+  config.performanceMode = false;
+  config.useExactDimensions = true;
+  config.cachePath = getCachePath(imagePath);
+
+  // Redirect framebuffer writes to a 1-row stack scratch strip so the live
+  // screen framebuffer stays 100% untouched while .pxc is written to SD.
+  uint8_t dummyStrip[208] = {0};
+  renderer.beginStripTarget(dummyStrip, 0, 1);
+  const bool ok = decoder->decodeToFramebuffer(imagePath, renderer, config);
+  renderer.endStripTarget();
+  return ok;
 }
 
 bool ImageBlock::needsDecode() const {

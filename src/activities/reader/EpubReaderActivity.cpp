@@ -443,6 +443,26 @@ void EpubReaderActivity::backgroundBuildTick() {
   }
 }
 
+void EpubReaderActivity::predecodeNextPageImageTick() {
+  RenderLock lock(RenderLock::Mode::Try);
+  if (!lock.ownsLock() || overlay != Overlay::None || !section || !epub) return;
+  if (buttonContactClosed() || anyButtonPressed() || pendingManualTurn != 0) return;
+  const int nextIdx = section->currentPage + 1;
+  if (nextIdx >= section->pageCount) return;
+  if (currentSpineIndex == lastPredecodedSpine && nextIdx == lastPredecodedPage) return;
+  if (ESP.getFreeHeap() < 48 * 1024 || ESP.getMaxAllocHeap() < 24 * 1024) return;
+
+  lastPredecodedSpine = currentSpineIndex;
+  lastPredecodedPage = nextIdx;
+
+  // Load next page metadata from section cache and silently decode any uncached
+  // image into its .pxc SD cache (using a 1-row stack strip so live fb is untouched).
+  auto nextPage = section->loadPage(nextIdx);
+  if (nextPage && nextPage->hasImages()) {
+    nextPage->precacheImages(renderer);
+  }
+}
+
 void EpubReaderActivity::openDictionaryWordSelect() {
   if (SETTINGS.dictionaryName[0] == '\0') {
     showDictionaryMessage = true;
@@ -980,8 +1000,9 @@ void EpubReaderActivity::loop() {
   prevTriggered = prevTriggered || touch.prev;
   nextTriggered = nextTriggered || touch.next;
   if (!prevTriggered && !nextTriggered) {
-    // Nothing to act on in this frame: build more of the chapter.
+    // Nothing to act on in this frame: build more of the chapter or pre-decode next page's images.
     backgroundBuildTick();
+    predecodeNextPageImageTick();
     return;
   }
 
@@ -2103,7 +2124,7 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   // flash on every AA page.
   const bool combinedGrayscaleBase =
       tiledGrayscale && !pageHasImages && grayscale.base == HalDisplay::GrayscaleBase::Combined;
-  const bool overlapRefresh = tiledGrayscale && grayscale.asyncBase && !pageHasImages;
+  const bool overlapRefresh = tiledGrayscale && grayscale.asyncBase && (!pageHasImages || !cleanImageBasePending);
   auto renderGrayscalePass = [&]() {
     // A4 gray planes replace the full page, including its clipping highlights.
     if (BoardConfig::isEegoA4()) drawClippingHighlights(*page, fontId, orientedMarginTop, orientedMarginLeft);
@@ -2138,10 +2159,14 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     LOG_DBG("ERS", "UC8279 image page: absolute quality waveform");
     pagesUntilFullRefresh = 1;
   } else if (pageHasImages) {
-    // Image pages use one base refresh before the grayscale pass. FAST leaves
-    // the panel receptive to the gray waveform; pending cleanup still honors
-    // the scheduled/manual HALF refresh.
-    renderer.displayBuffer(cleanImageBasePending ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
+    // Image pages use one base refresh before the grayscale pass. When no full/half
+    // cleanup is due, run the base refresh asynchronously so the CPU builds the
+    // grayscale planes in parallel while the panel scans (~300 ms faster).
+    if (overlapRefresh) {
+      renderer.displayBufferAsync(HalDisplay::FAST_REFRESH);
+    } else {
+      renderer.displayBuffer(cleanImageBasePending ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
+    }
     pagesUntilFullRefresh = 1;
   } else if (combinedGrayscaleBase) {
     // Stash the base without activating; displayGrayBuffer() below commits

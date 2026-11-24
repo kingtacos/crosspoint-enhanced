@@ -198,6 +198,51 @@ struct DirectPixelWriter {
       fb[byteIndex] |= bitMask;  // Set bit (draw white)
     }
   }
+
+  // Fast row blit for packed 2bpp .pxc rows (4 pixels/byte, MSB first).
+  // In Portrait/PortraitInverted mode (phyXStepX == 0), phyX and bitMask are
+  // constant for the entire row and fb advances by a fixed stride per column,
+  // eliminating per-pixel mode switches, multiplies, and bounds checks (~6-10x faster).
+  inline void writeRowPacked2bpp(int xBase, const uint8_t* rowBuffer, int colStart, int colEnd) const {
+    if (colStart >= colEnd) return;
+    if (phyXStepX == 0 && !ditherBw) {
+      if (mode == GfxRenderer::BW || mode == GfxRenderer::GRAYSCALE_MSB || mode == GfxRenderer::GRAYSCALE_LSB) {
+        // Action LUT indexed by 2-bit pixel value: 0 = skip, 1 = clear (black), 2 = set (white).
+        uint8_t act[4] = {0, 0, 0, 0};
+        if (mode == GfxRenderer::BW) {
+          act[0] = 1;
+          act[1] = 1;
+          act[2] = 1;
+        } else {
+          const bool msb = (mode == GfxRenderer::GRAYSCALE_MSB);
+          for (uint8_t pv = 0; pv < 4; ++pv) {
+            const auto p = grayPlanePixel(pv, msb, absolute);
+            if (p.write) act[pv] = p.black ? 1 : 2;
+          }
+        }
+        const int phyX = rowPhyXBase;
+        const uint8_t bitMask = static_cast<uint8_t>(1u << (7 - (phyX & 7)));
+        const uint8_t invMask = static_cast<uint8_t>(~bitMask);
+        const int startSy = rowPhyYBase + (xBase + colStart) * phyYStepX - originY;
+        const int stride = phyYStepX * static_cast<int>(displayWidthBytes);
+        uint8_t* dst = fb + static_cast<ptrdiff_t>(startSy) * displayWidthBytes + (phyX >> 3);
+        for (int col = colStart; col < colEnd; ++col, dst += stride) {
+          const uint8_t pv = (rowBuffer[col >> 2] >> (6 - (col & 3) * 2)) & 0x03;
+          const uint8_t a = act[pv];
+          if (a == 1) {
+            *dst &= invMask;
+          } else if (a == 2) {
+            *dst |= bitMask;
+          }
+        }
+        return;
+      }
+    }
+    for (int col = colStart; col < colEnd; ++col) {
+      const uint8_t pv = (rowBuffer[col >> 2] >> (6 - (col & 3) * 2)) & 0x03;
+      writePixel(xBase + col, pv);
+    }
+  }
 };
 
 // Direct cache writer that eliminates per-pixel overhead from PixelCache::setPixel().

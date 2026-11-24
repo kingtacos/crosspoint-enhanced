@@ -17,6 +17,7 @@ class ImageBlock final : public Block {
 
   bool hasValidCache() const;
   bool needsDecode() const;
+  bool precache(GfxRenderer& renderer) const;
   void renderPlaceholder(GfxRenderer& renderer, int x, int y) const;
   static void clearRenderFailures();
 

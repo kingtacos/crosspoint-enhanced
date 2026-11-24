@@ -107,15 +107,15 @@ constexpr size_t MIN_FREE_HEAP_FOR_JPEG = JPEG_DECODER_APPROX_SIZE + 16 * 1024;
 // Choose JPEGDEC's built-in scale factor for coarse downscaling.
 // Returns the scale denominator (1, 2, 4, or 8) and sets jpegScaleOption.
 int chooseJpegScale(float targetScale, int& jpegScaleOption) {
-  if (targetScale <= 0.125f) {
+  if (targetScale <= 0.15f) {
     jpegScaleOption = JPEG_SCALE_EIGHTH;
     return 8;
   }
-  if (targetScale <= 0.25f) {
+  if (targetScale <= 0.30f) {
     jpegScaleOption = JPEG_SCALE_QUARTER;
     return 4;
   }
-  if (targetScale <= 0.5f) {
+  if (targetScale <= 0.60f) {
     jpegScaleOption = JPEG_SCALE_HALF;
     return 2;
   }
