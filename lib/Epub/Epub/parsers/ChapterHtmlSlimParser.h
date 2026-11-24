@@ -1,7 +1,6 @@
 #pragma once
 
 #include <HalStorage.h>
-#include <expat.h>
 
 #include <array>
 #include <climits>
@@ -17,6 +16,7 @@
 #include "Epub/blocks/TextBlock.h"
 #include "Epub/css/CssParser.h"
 #include "Epub/css/CssStyle.h"
+#include "Epub/parsers/FastHtmlTokenizer.h"
 
 class Page;
 class GfxRenderer;
@@ -237,7 +237,8 @@ class ChapterHtmlSlimParser {
   // until the whole thing is laid out. parseFile_ and the expat parser stay alive
   // for the lifetime of the parse so it can be paused and resumed at buffer
   // boundaries.
-  XML_Parser xmlParser_ = nullptr;
+  std::unique_ptr<FastHtmlTokenizer> htmlTokenizer_;
+  std::vector<char> parseBuf_;
   HalFile parseFile_;
   uint32_t parseStartTime_ = 0;
 
@@ -282,11 +283,10 @@ class ChapterHtmlSlimParser {
   void pushBlockTextStyleEntry(const CssStyle& cssStyle);
   void pushDecorationStyleEntry(CssTextDecoration defaultDecoration, const CssStyle& cssStyle);
   void emitHorizontalRule(const BlockStyle& blockStyle);
-  // XML callbacks
-  static void XMLCALL startElement(void* userData, const XML_Char* name, const XML_Char** atts);
-  static void XMLCALL characterData(void* userData, const XML_Char* s, int len);
-  static void XMLCALL defaultHandlerExpand(void* userData, const XML_Char* s, int len);
-  static void XMLCALL endElement(void* userData, const XML_Char* name);
+  // HTML tokenizer callbacks
+  static void startElement(void* userData, const char* name, const char** atts);
+  static void characterData(void* userData, const char* s, int len);
+  static void endElement(void* userData, const char* name);
 
  public:
   explicit ChapterHtmlSlimParser(

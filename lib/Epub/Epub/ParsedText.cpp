@@ -1127,8 +1127,11 @@ std::vector<size_t> ParsedText::computeLineBreaks(const GfxRenderer& renderer, c
   dp[totalWordCount - 1] = 0;
   ans[totalWordCount - 1] = totalWordCount - 1;
 
+  const bool isJustified = blockStyle.alignment == CssTextAlign::Justify;
+
   for (int i = totalWordCount - 2; i >= 0; --i) {
     int currlen = 0;
+    int gapCount = 0;
     dp[i] = MAX_COST;
 
     // First line has reduced width due to text-indent
@@ -1147,6 +1150,7 @@ std::vector<size_t> ParsedText::computeLineBreaks(const GfxRenderer& renderer, c
         gap = scaleSpace(renderer.getSpaceAdvance(fontId, lastCodepoint(wordAt(j - 1)), firstCodepoint(wordAt(j)),
                                                   getWordStyleAt(j - 1)),
                          wordSpacingPercent);
+        ++gapCount;
       }
 
       // Calculate extraStartOffset for the first word on the line (i) (protect left margin)
@@ -1175,8 +1179,19 @@ std::vector<size_t> ParsedText::computeLineBreaks(const GfxRenderer& renderer, c
         cost = 0;  // Last line
       } else {
         const int remainingSpace = effectivePageWidth - currlen;
-        // Use long long for the square to prevent overflow
-        const long long cost_ll = static_cast<long long>(remainingSpace) * remainingSpace + dp[j + 1];
+        long long lineBadness;
+        if (isJustified) {
+          // Knuth-Plass cubic badness on per-gap stretch: strongly penalizes
+          // sparse 2-3 word lines with wide rivers over denser balanced lines.
+          const int perGap = (remainingSpace * 4) / (gapCount > 0 ? gapCount : 1);
+          lineBadness = static_cast<long long>(perGap) * perGap * perGap;
+          if (gapCount == 0) {
+            lineBadness += static_cast<long long>(remainingSpace) * remainingSpace * 4;
+          }
+        } else {
+          lineBadness = static_cast<long long>(remainingSpace) * remainingSpace;
+        }
+        const long long cost_ll = lineBadness + dp[j + 1];
 
         if (cost_ll > MAX_COST) {
           cost = MAX_COST;
@@ -1555,6 +1570,12 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
   const int justifyExtra = (effectiveAlignment == CssTextAlign::Justify && !isLastLine)
                                ? computeJustifyExtra(spareSpace, actualGapCount)
                                : 0;
+  // Distribute integer-division remainder (+1 px across the first `justifyRem`
+  // gaps) so justified lines land pixel-exact flush on the right margin.
+  int justifyRem = (effectiveAlignment == CssTextAlign::Justify && !isLastLine && actualGapCount >= MIN_JUSTIFY_GAPS &&
+                    spareSpace > 0)
+                       ? (spareSpace % static_cast<int>(actualGapCount))
+                       : 0;
 
   // BiDi processing: reorder words with UAX#9 in full-line context.
   visualOrderScratch.clear();
@@ -1768,6 +1789,10 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
           if (wordIdx > 0 && lineWords[wordIdx] == " " && continuesVec[lastBreakAt + wordIdx] &&
               effectiveAlignment == CssTextAlign::Justify && !isLastLine) {
             advance += justifyExtra;
+            if (justifyRem > 0) {
+              advance += 1;
+              --justifyRem;
+            }
           }
           xpos += advance;
         } else {
@@ -1783,6 +1808,10 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
           }
           if (wordIdx + 1 < lineWordCount && effectiveAlignment == CssTextAlign::Justify && !isLastLine) {
             gap += justifyExtra;
+            if (justifyRem > 0) {
+              gap += 1;
+              --justifyRem;
+            }
           }
           xpos += wordWidths[lastBreakAt + wordIdx] + gap;
         }
