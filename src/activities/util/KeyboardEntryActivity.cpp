@@ -353,33 +353,151 @@ bool KeyboardEntryActivity::activateValue(const int16_t value, const bool longPr
         shifted = false;  // shift auto-releases after one character
         clampSelection();
       }
-      // Bigram/trigram "Magnetic Cursor": snap QWERTY selection to the most likely
-      // next English letter on non-touch button devices (zero learning curve!).
+      // 3-tier "Magnetic Cursor" (word-prefix dictionary -> suffix-to-Space + 95 trigrams ->
+      // center-biased bigram fallback) for non-touch D-pad typing on QWERTY.
       if (!mappedInput.hasTouch() && !symbols && inputType == InputType::Text && out[0] != '\0' && out[1] == '\0') {
         auto toLow = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
         const char c1 = toLow(out[0]);
         char pred = 0;
+
         if (c1 == ' ') {
-          pred = 't';  // #1 word-starting letter in English (top-center of QWERTY)
+          // Top-center of QWERTY ('t' is #1 English word starter and <=3 taps from s/a/c/h/r/d/b/m/p/w)
+          pred = 't';
         } else if (c1 >= 'a' && c1 <= 'z') {
-          const char c0 = (cursorPos >= 2) ? toLow(text[cursorPos - 2]) : 0;
-          // High-confidence English trigrams
-          if (c0 == 't' && c1 == 'h') pred = 'e';
-          else if (c0 == 'a' && c1 == 'n') pred = 'd';
-          else if (c0 == 'i' && c1 == 'n') pred = 'g';
-          else if (c0 == 'p' && c1 == 'r') pred = 'o';
-          else if (c0 == 'c' && c1 == 'h') pred = 'a';
-          else if (c0 == 's' && c1 == 'h') pred = 'e';
-          else if (c0 == 'w' && c1 == 'h') pred = 'a';
-          else if (c0 == 'q' && c1 == 'u') pred = 'e';
-          else if (c0 == 's' && c1 == 't') pred = 'o';
-          else if (c0 == 'h' && c1 == 'a') pred = 'r';
-          else if (c0 == 'o' && c1 == 'n') pred = 'e';
-          else {
-            // Top English bigram next-letter table for a..z
+          // Extract current lowercase word prefix ending at cursorPos (up to 16 chars)
+          char word[17];
+          size_t wlen = 0;
+          size_t start = cursorPos;
+          while (start > 0 && wlen < 16) {
+            const char ch = toLow(text[start - 1]);
+            if (ch < 'a' || ch > 'z') break;
+            start--;
+            wlen++;
+          }
+          for (size_t i = 0; i < wlen; i++) {
+            word[i] = toLow(text[start + i]);
+          }
+          word[wlen] = '\0';
+
+          // Tier 1: Frequency-ordered English + book/author prefix dictionary (flash-only .rodata)
+          if (wlen >= 2) {
+            static constexpr const char* const DICT[] = {
+                // Top English & title words
+                "the", "and", "of", "to", "in", "for", "with", "from", "that", "this", "into", "over", "under",
+                "about", "after", "before", "between", "through", "without", "never", "always", "every", "other",
+                "where", "when", "what", "which", "while", "there", "their", "they", "them", "then", "than",
+                "have", "been", "were", "will", "would", "could", "should", "just", "like", "more", "most",
+                "some", "only", "also", "very", "well", "back", "even", "still", "here", "down", "away", "again",
+                "once", "upon", "book", "books", "story", "stories", "novel", "world", "house", "night", "light",
+                "dark", "blood", "shadow", "king", "queen", "lord", "rings", "ring", "dune", "harry", "potter",
+                "chronicles", "empire", "kingdom", "throne", "dragon", "magic", "sword", "fire", "wind", "star",
+                "stars", "moon", "time", "life", "death", "love", "heart", "secret", "mystery", "history", "guide",
+                "complete", "collected", "poems", "essays", "first", "last", "great", "little", "black", "white",
+                "green", "blue", "gold", "silver", "iron", "glass", "stone", "bone", "city", "garden", "forest",
+                "mountain", "river", "island", "tower", "castle", "palace", "bridge", "road", "path", "door",
+                "window", "mirror", "dream", "song", "name", "game", "peace", "science", "philosophy", "psychology",
+                "atomic", "habits", "sapiens", "thinking", "power", "woman", "girl", "child", "children", "people",
+                "human", "mind", "body", "soul", "earth", "space", "galaxy", "universe", "future", "past",
+                "american", "english", "modern", "ancient", "good", "small", "long", "short", "high", "deep",
+                "wild", "lost", "found", "dead", "alive", "broken", "silent", "hidden", "forgotten", "invisible",
+                "infinite", "eternal", "final", "origin", "return", "rise", "fall", "beyond", "three", "four",
+                "five", "seven", "hundred", "thousand", "million",
+                // Popular authors & series keywords
+                "stephen", "brandon", "sanderson", "tolkien", "agatha", "christie", "george", "martin", "frank",
+                "herbert", "isaac", "asimov", "neil", "gaiman", "terry", "pratchett", "ursula", "octavia",
+                "patrick", "rothfuss", "robin", "hobb", "abercrombie", "pierce", "brown", "rebecca", "sarah",
+                "james", "john", "david", "michael", "robert", "william", "richard", "charles", "thomas", "jane",
+                "austen", "mary", "shelley", "bram", "stoker", "herman", "melville", "fyodor", "dostoevsky",
+                "tolstoy", "franz", "kafka", "albert", "camus", "oscar", "wilde", "mark", "twain", "ernest",
+                "hemingway", "scott", "fitzgerald", "gatsby", "harper", "virginia", "woolf", "charlotte", "emily",
+                "bronte", "arthur", "conan", "doyle", "sherlock", "holmes", "jules", "verne", "bradbury", "philip",
+                "kurt", "vonnegut", "douglas", "adams", "cormac", "mccarthy", "haruki", "murakami", "donna",
+                "tartt", "gillian", "flynn", "andy", "weir", "blake", "crouch", "martha", "wells", "becky",
+                "chambers", "susanna", "clarke", "madeline", "miller", "taylor", "jenkins", "reid", "henry",
+                "colleen", "hoover", "kristin", "hannah", "delia", "owens", "paulo", "coelho", "khaled",
+                "hosseini", "kazuo", "ishiguro", "gabriel", "garcia", "marquez", "borges", "mistborn", "stormlight",
+                "hobbit", "foundation", "ender", "hyperion", "witcher", "wheel", "narnia", "odyssey", "iliad",
+                "frankenstein", "dracula", "pride", "prejudice", "mockingbird", "catcher", "alchemist", "project",
+                "hail", "martian",
+            };
+            bool exactMatch = false;
+            for (const char* w : DICT) {
+              if (std::strncmp(w, word, wlen) == 0) {
+                if (w[wlen] == '\0') {
+                  exactMatch = true;
+                  // Immediate Space for complete common stop words & 4+ letter matches
+                  if (wlen >= 3 || (wlen == 2 && (std::strcmp(word, "of") == 0 || std::strcmp(word, "to") == 0 ||
+                                                  std::strcmp(word, "in") == 0 || std::strcmp(word, "by") == 0))) {
+                    pred = ' ';
+                    break;
+                  }
+                } else {
+                  pred = w[wlen];
+                  break;
+                }
+              }
+            }
+            if (pred == 0 && exactMatch) pred = ' ';
+          }
+
+          // Tier 2a: Strong English word-ending suffixes (wlen >= 3) -> snap to SPACE
+          if (pred == 0 && wlen >= 3) {
+            const char* tail3 = word + wlen - 3;
+            static constexpr const char* const END_SUFFIX3[] = {
+                "ing", "ion", "ent", "ant", "est", "ful", "ous", "ive", "ble", "ery", "ory", "ary",
+                "ity", "ism", "ist", "ize", "ate", "ure", "age", "ess", "ish", "ood", "ook", "own",
+                "ght", "tch", "dge", "nce", "nse", "rse", "ver", "ter", "der", "ner", "per", "ber",
+                "ker", "mer", "ser", "ler", "ger", "her", "man", "men", "son", "ton", "day", "way",
+            };
+            for (const char* suf : END_SUFFIX3) {
+              if (tail3[0] == suf[0] && tail3[1] == suf[1] && tail3[2] == suf[2]) {
+                pred = ' ';
+                break;
+              }
+            }
+          }
+
+          // Tier 2b: High-confidence English trigrams (c0, c1 -> pred)
+          if (pred == 0 && wlen >= 2) {
+            const char c0 = word[wlen - 2];
+            struct Trigram {
+              char a;
+              char b;
+              char next;
+            };
+            static constexpr Trigram TRIGRAMS[] = {
+                {'t', 'h', 'e'}, {'h', 'e', 'r'}, {'i', 'n', 'g'}, {'e', 'r', 'e'}, {'a', 'n', 'd'}, {'r', 'e', 'a'},
+                {'o', 'n', 'e'}, {'a', 't', 'e'}, {'e', 'n', 't'}, {'t', 'i', 'o'}, {'e', 's', 't'}, {'o', 'r', 'e'},
+                {'t', 'e', 'r'}, {'a', 'l', 'l'}, {'a', 'r', 'e'}, {'s', 't', 'a'}, {'s', 'e', 'r'}, {'h', 'a', 'v'},
+                {'o', 'u', 'r'}, {'i', 'o', 'n'}, {'l', 'e', 'a'}, {'v', 'e', 'r'}, {'c', 'o', 'm'}, {'m', 'e', 'n'},
+                {'d', 'e', 'r'}, {'h', 'i', 's'}, {'r', 'i', 'n'}, {'r', 'o', 'm'}, {'i', 'c', 'a'}, {'n', 'e', 'w'},
+                {'e', 'a', 'r'}, {'r', 'a', 'n'}, {'l', 'i', 'g'}, {'c', 'h', 'a'}, {'m', 'a', 'n'}, {'s', 'i', 'o'},
+                {'o', 'm', 'e'}, {'u', 'r', 'e'}, {'c', 'a', 'n'}, {'e', 'l', 'l'}, {'t', 'a', 'l'}, {'l', 'a', 'n'},
+                {'d', 'i', 's'}, {'f', 'o', 'r'}, {'h', 'o', 'u'}, {'p', 'e', 'r'}, {'e', 'c', 't'}, {'p', 'r', 'o'},
+                {'n', 'o', 't'}, {'u', 's', 'e'}, {'a', 'c', 't'}, {'o', 't', 'h'}, {'i', 'l', 'l'}, {'t', 'r', 'a'},
+                {'n', 'c', 'e'}, {'s', 'o', 'n'}, {'u', 'n', 'd'}, {'l', 'o', 'r'}, {'w', 'a', 's'}, {'i', 'e', 's'},
+                {'e', 'e', 'n'}, {'o', 'o', 'k'}, {'s', 'h', 'e'}, {'w', 'h', 'a'}, {'q', 'u', 'e'}, {'b', 'r', 'o'},
+                {'c', 'r', 'o'}, {'d', 'r', 'a'}, {'f', 'l', 'o'}, {'f', 'r', 'o'}, {'g', 'l', 'a'}, {'g', 'r', 'e'},
+                {'p', 'l', 'a'}, {'s', 'c', 'i'}, {'s', 'k', 'y'}, {'s', 'l', 'e'}, {'s', 'm', 'a'}, {'s', 'n', 'o'},
+                {'s', 'p', 'a'}, {'s', 'w', 'o'}, {'t', 'w', 'i'}, {'w', 'r', 'i'}, {'k', 'n', 'i'}, {'p', 'h', 'i'},
+                {'g', 'h', 't'}, {'c', 'k', ' '}, {'n', 'd', ' '}, {'n', 'g', ' '}, {'n', 't', ' '}, {'e', 'd', ' '},
+                {'l', 'y', ' '}, {'l', 'l', ' '}, {'s', 's', ' '}, {'c', 'e', ' '}, {'g', 'e', ' '}, {'r', 's', ' '},
+            };
+            for (const auto& tg : TRIGRAMS) {
+              if (tg.a == c0 && tg.b == c1) {
+                pred = tg.next;
+                break;
+              }
+            }
+          }
+
+          // Tier 3: Center-biased English bigram fallback (avoids flinging to far edges on weak guesses)
+          if (pred == 0) {
             static constexpr char BIGRAM_NEXT[26] = {
-                'n', 'e', 'o', 'e', 'r', 'o', 'e', 'e', 'n', 'e', 'e', 'e', 'a',
-                'd', 'n', 'r', 'u', 'e', 't', 'h', 'r', 'e', 'h', 't', 'o', 'e',
+                // a    b    c    d    e    f    g    h    i    j    k    l    m
+                'n', 'r', 'h', 'e', 'r', 'o', 'h', 'e', 'n', 'u', 'i', 'i', 'a',
+                // n    o    p    q    r    s    t    u    v    w    x    y    z
+                'g', 'n', 'r', 'u', 'e', 't', 'h', 'r', 'e', 'h', 't', 'o', 'e',
             };
             pred = BIGRAM_NEXT[c1 - 'a'];
           }
