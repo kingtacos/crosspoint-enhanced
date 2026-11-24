@@ -1844,6 +1844,10 @@ void GfxRenderer::clearScreen(const uint8_t color) const {
     memset(_stripBuf, color, static_cast<size_t>(panelWidthBytes) * _stripRows);
     return;
   }
+  if (frameBuffer && frameBuffer != display.getFrameBuffer()) {
+    memset(frameBuffer, color, frameBufferSize);
+    return;
+  }
   display.clearScreen(color);
 }
 
