@@ -545,7 +545,7 @@ void OpenLibraryActivity::showHomeMenu() {
 void OpenLibraryActivity::rebuildHomeRows() {
   rowItems.clear();
   savedRows.clear();
-  rowItems.reserve(1 + std::size(SHELVES) + recentSearches.size());
+  rowItems.reserve(1 + std::size(SHELVES) + recentSearches.size() + (recentSearches.empty() ? 0 : 1));
 
   fui::ListItem searchItem;
   searchItem.label = tr(STR_SEARCH);
@@ -568,6 +568,14 @@ void OpenLibraryActivity::rebuildHomeRows() {
     item.value = ">";
     item.actionValue = static_cast<int16_t>(1 + std::size(SHELVES) + i);
     rowItems.push_back(item);
+  }
+
+  if (!recentSearches.empty()) {
+    fui::ListItem clearItem;
+    clearItem.label = "Clear search history";
+    clearItem.value = "×";
+    clearItem.actionValue = static_cast<int16_t>(1 + std::size(SHELVES) + recentSearches.size());
+    rowItems.push_back(clearItem);
   }
 }
 
@@ -720,6 +728,20 @@ void OpenLibraryActivity::recordRecentSearch(const std::string& query) {
     f.write(reinterpret_cast<const uint8_t*>("\n"), 1);
   }
   f.close();
+}
+
+void OpenLibraryActivity::clearRecentSearches() {
+  Storage.remove(RECENT_SEARCHES_PATH);
+  {
+    RenderLock lock;
+    recentSearches.clear();
+    searchQuery.clear();
+    if (view == View::HOME) {
+      rebuildHomeRows();
+    }
+  }
+  nav.reset();
+  requestUpdate();
 }
 
 bool OpenLibraryActivity::loadCachedMirrors() {
@@ -935,6 +957,8 @@ void OpenLibraryActivity::activateIndex(const int index) {
     const size_t recentIdx = shelfIdx - std::size(SHELVES);
     if (recentIdx < recentSearches.size()) {
       performSearch(recentSearches[recentIdx]);
+    } else if (!recentSearches.empty() && recentIdx == recentSearches.size()) {
+      clearRecentSearches();
     }
     return;
   }

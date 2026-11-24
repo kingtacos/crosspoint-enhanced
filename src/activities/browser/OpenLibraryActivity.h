@@ -93,6 +93,7 @@ class OpenLibraryActivity final : public CatalogActivity {
   // --- SD cache helpers ------------------------------------------------------
   void loadRecentSearches();
   void recordRecentSearch(const std::string& query);
+  void clearRecentSearches();
   bool loadCachedMirrors();
   void saveCachedMirrors() const;
   void saveBookListTo(const char* path) const;
