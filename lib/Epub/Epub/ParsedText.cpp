@@ -153,6 +153,63 @@ int computeJustifyExtra(const int spareSpace, const size_t gapCount) {
   return spareSpace / static_cast<int>(gapCount);
 }
 
+// Optical margin alignment (hanging punctuation) fractions in eighths (0..8).
+// Hanging opening quotes slightly into the left margin and trailing hyphens,
+// commas, periods, and closing quotes slightly into the right margin makes the
+// visual text column appear razor-straight like a typeset hardcover or Kobo.
+int leftHangEighths(const uint32_t cp) {
+  switch (cp) {
+    case 0x201C:  // “
+    case 0x2018:  // ‘
+    case '"':
+    case '\'':
+    case 0x00AB:  // «
+      return 4;   // 50%
+    default:
+      return 0;
+  }
+}
+
+int rightHangEighths(const uint32_t cp) {
+  switch (cp) {
+    case '-':
+    case 0x2010:  // ‐
+    case '.':
+    case ',':
+      return 4;   // 50%
+    case 0x201D:  // ”
+    case 0x2019:  // ’
+    case '"':
+    case '\'':
+    case 0x00BB:  // »
+    case ':':
+    case ';':
+    case 0x2014:  // —
+    case 0x2013:  // –
+      return 3;   // 37.5%
+    default:
+      return 0;
+  }
+}
+
+int measureCodepointWidth(const GfxRenderer& renderer, const int fontId, const uint32_t cp,
+                          const EpdFontFamily::Style style) {
+  char buf[5] = {};
+  if (cp < 0x80) {
+    buf[0] = static_cast<char>(cp);
+  } else if (cp < 0x800) {
+    buf[0] = static_cast<char>(0xC0 | (cp >> 6));
+    buf[1] = static_cast<char>(0x80 | (cp & 0x3F));
+  } else if (cp < 0x10000) {
+    buf[0] = static_cast<char>(0xE0 | (cp >> 12));
+    buf[1] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+    buf[2] = static_cast<char>(0x80 | (cp & 0x3F));
+  } else {
+    return 0;
+  }
+  return renderer.getTextAdvanceX(fontId, buf, style, 0);
+}
+
 // Removes every soft hyphen in-place so rendered glyphs match measured widths.
 void stripSoftHyphensInPlace(std::string& word) {
   size_t pos = 0;
@@ -847,12 +904,64 @@ void ParsedText::layoutAndExtractLines(const GfxRenderer& renderer, const int fo
   auto wordWidths = calculateWordWidths(renderer, fontId);
 
   std::vector<size_t> lineBreakIndices;
-  if (hyphenationEnabled || maxLines != SIZE_MAX) {
-    // Bounded layout must leave words beyond the emitted lines unsplit for a later width.
+  if (maxLines != SIZE_MAX) {
+    // Bounded layout (e.g. drop caps) must leave words beyond the emitted lines unsplit for a later width.
     lineBreakIndices = computeHyphenatedLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues,
                                                    wordNoSpaceBefore, maxLines);
   } else {
+    // Always use Knuth-Plass DP for globally balanced paragraphs. When hyphenation
+    // is enabled, iteratively hyphenate only the overflowing words of loose lines
+    // and re-run DP so paragraphs stay balanced without unnecessary hyphens.
     lineBreakIndices = computeLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues, wordNoSpaceBefore);
+    if (hyphenationEnabled && lineBreakIndices.size() > 1) {
+      const int firstLineIndent = resolveFirstLineIndent(true, renderer, fontId);
+      const bool isJustified = blockStyle.alignment == CssTextAlign::Justify;
+      for (int pass = 0; pass < 4; ++pass) {
+        bool splitAny = false;
+        size_t lineStart = 0;
+        for (size_t li = 0; li + 1 < lineBreakIndices.size(); ++li) {
+          const size_t lineEnd = lineBreakIndices[li];
+          const int effW = (li == 0 && !firstLineConsumed) ? (pageWidth - firstLineIndent) : pageWidth;
+          int usedW = calculateRubyExtraStartOffset(lineStart, words.size(), renderer, fontId);
+          int gaps = 0;
+          for (size_t k = lineStart; k < lineEnd; ++k) {
+            if (k > lineStart) {
+              if (wordContinues[k]) {
+                usedW += renderer.getKerning(fontId, lastCodepoint(wordAt(k - 1)), firstCodepoint(wordAt(k)),
+                                             getWordStyleAt(k - 1), blockStyle.characterSpacing);
+              } else if (wordNoSpaceBefore[k]) {
+                usedW += blockStyle.characterSpacing;
+              } else {
+                usedW += scaleSpace(renderer.getSpaceAdvance(fontId, lastCodepoint(wordAt(k - 1)),
+                                                             firstCodepoint(wordAt(k)), getWordStyleAt(k - 1)),
+                                    wordSpacingPercent);
+                ++gaps;
+              }
+            }
+            usedW += wordWidths[k];
+          }
+          const int rem = effW - usedW - calculateRubyExtraEndOffset(lineStart, lineEnd, renderer, fontId);
+          const bool tooLoose = isJustified ? (gaps > 0 ? rem > gaps * 7 : rem > effW / 5) : (rem > effW / 4);
+          if (tooLoose && lineEnd < words.size()) {
+            const int spaceW =
+                wordContinues[lineEnd]
+                    ? 0
+                    : scaleSpace(renderer.getSpaceAdvance(fontId, lastCodepoint(wordAt(lineEnd - 1)),
+                                                          firstCodepoint(wordAt(lineEnd)), getWordStyleAt(lineEnd - 1)),
+                                 wordSpacingPercent);
+            const int avail = rem - spaceW;
+            if (avail > 0 && hyphenateWordAtIndex(lineEnd, avail, renderer, fontId, wordWidths,
+                                                  /*allowFallbackBreaks=*/false)) {
+              splitAny = true;
+              break;  // Re-run Knuth-Plass DP with the newly split word
+            }
+          }
+          lineStart = lineEnd;
+        }
+        if (!splitAny) break;
+        lineBreakIndices = computeLineBreaks(renderer, fontId, pageWidth, wordWidths, wordContinues, wordNoSpaceBefore);
+      }
+    }
   }
   const bool allLinesComputed = lineBreakIndices.back() == words.size();
   const size_t lineCount = lineBreakIndices.size() - (!includeLastLine && allLinesComputed ? 1 : 0);
@@ -1564,9 +1673,38 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
           ? CssTextAlign::Right
           : blockStyle.alignment;
 
+  // Optical margin alignment (hanging punctuation) for crisp LTR book margins:
+  // Opening quotes hang slightly into the left margin on non-indented lines;
+  // trailing hyphens, commas, periods, and closing quotes hang slightly into the
+  // right margin on justified lines. Clamped to <= 5 px so glyphs stay safely
+  // inside page margins.
+  int leftHangPx = 0;
+  int rightHangPx = 0;
+  if (!blockStyle.isRtl && !hasRtlWord && lineWordCount > 0) {
+    if (firstLineIndent == 0 && extraStartOffset == 0 &&
+        (effectiveAlignment == CssTextAlign::Left || effectiveAlignment == CssTextAlign::Justify)) {
+      const uint32_t firstCp = firstCodepoint(lineWords[0]);
+      const int frac = leftHangEighths(firstCp);
+      if (frac > 0) {
+        const int gw = measureCodepointWidth(renderer, fontId, firstCp, lineWordStyles[0]);
+        leftHangPx = std::min(5, (gw * frac) / 8);
+      }
+    }
+    if (effectiveAlignment == CssTextAlign::Justify && !isLastLine && extraEndOffset == 0) {
+      const uint32_t lastCp = lastCodepoint(lineWords[lineWordCount - 1]);
+      const int frac = rightHangEighths(lastCp);
+      if (frac > 0) {
+        const int gw = measureCodepointWidth(renderer, fontId, lastCp, lineWordStyles[lineWordCount - 1]);
+        rightHangPx = std::min(5, (gw * frac) / 8);
+      }
+    }
+  }
+
   // For justified text, compute per-gap extra to distribute remaining space evenly.
   // extraEndOffset reserves space for any ruby group at the right edge of the line.
-  const int spareSpace = effectivePageWidth - extraStartOffset - extraEndOffset - lineWordWidthSum - totalNaturalGaps;
+  const int spareSpace =
+      effectivePageWidth + leftHangPx + rightHangPx - extraStartOffset - extraEndOffset - lineWordWidthSum -
+      totalNaturalGaps;
   const int justifyExtra = (effectiveAlignment == CssTextAlign::Justify && !isLastLine)
                                ? computeJustifyExtra(spareSpace, actualGapCount)
                                : 0;
@@ -1767,7 +1905,7 @@ void ParsedText::extractLine(const size_t breakIndex, const int pageWidth, const
       }
     } else {
       // LTR: position words from left to right
-      int xpos = firstLineIndent + extraStartOffset;
+      int xpos = firstLineIndent + extraStartOffset - leftHangPx;
       if (effectiveAlignment == CssTextAlign::Right) {
         xpos = effectivePageWidth - lineWordWidthSum - totalNaturalGaps;
       } else if (effectiveAlignment == CssTextAlign::Center) {
