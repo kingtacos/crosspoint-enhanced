@@ -122,6 +122,23 @@ class OpdsBookBrowserActivity final : public CatalogActivity {
   // Decodes the /unlock response ({content_key: b64, expires: epoch}).
   static bool parseUnlockResponse(const std::string& response, LcpWrappedKey* wrapped, int64_t* expiresAt);
   std::string downloadDestination(const OpdsEntry& book) const;
+  // Where downloadDestination() would save the book, without creating the
+  // folder; used to spot books that are already on the SD card.
+  std::string bookPath(const OpdsEntry& book) const;
+  // Parallel to entries: 1 when that book is already saved on the SD card.
+  std::vector<uint8_t> savedRows;
+  bool isSavedRow(int index) const {
+    return index >= 0 && index < static_cast<int>(savedRows.size()) && savedRows[index] != 0;
+  }
+  // Companion-server wait: books served from ".../opds/get/<md5>.epub" can be
+  // prepared first via ".../opds/prepare/<md5>", which reports the server's
+  // queue/download progress as a display line. Empty when not waiting.
+  std::string prepareLine;
+  // True while copying a book the server prepared (step 2 of 2).
+  bool copyingFromServer = false;
+  // Polls the prepare endpoint until the book is ready. False when cancelled
+  // or failed (state is then set for finishDownload/ERROR).
+  bool waitForServerPrepare(const std::string& downloadUrl);
   bool verifyAndRegisterEpub(const std::string& filename);
   // Fulfilled LCP book awaiting its passphrase (path + parsed license).
   freeink::content::LcpLicense pendingLcpLicense;

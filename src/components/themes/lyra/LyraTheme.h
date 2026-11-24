@@ -32,8 +32,10 @@ constexpr ThemeMetrics values = {.batteryWidth = 16,
                                  .headerTitleAlign = 0,  // left
                                  .headerBatterySide = 0,
                                  .headerClockCentered = false,
-                                 .menuRowHeight = 64,
-                                 .menuSpacing = 8,
+                                 // Sized so all seven Home items (with TTC and Open Library)
+                                 // fit above the bottom button hints on the X4.
+                                 .menuRowHeight = 48,
+                                 .menuSpacing = 6,
                                  .tabSpacing = 8,
                                  .tabBarHeight = 48,
                                  .scrollBarWidth = 4,

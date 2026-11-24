@@ -1,6 +1,7 @@
 #include "OpdsBookBrowserActivity.h"
 
 #include <Arduino.h>
+#include <ArduinoJson.h>
 #include <FontCacheManager.h>
 #include <FreeInkUIIcon.h>
 #include <GfxRenderer.h>
@@ -21,11 +22,15 @@
 
 #include "BookKey.h"
 #include "CrossPointSettings.h"
+#include "CrossPointState.h"
 #include "LcpPassphraseStore.h"
 #include "MappedInputManager.h"
 #include "OpdsTokenStore.h"
+#include "SilentRestart.h"
+#include "activities/ActivityManager.h"
 #include "activities/util/DetailsActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
+#include "components/CatalogScreens.h"
 #include "components/UITheme.h"
 #include "components/icons/opdsIcons.h"
 #include "network/HttpDownloader.h"
@@ -114,6 +119,17 @@ void OpdsBookBrowserActivity::onExit() {
 void OpdsBookBrowserActivity::activateIndex(const int index) {
   app.clearTapFlash();
   const auto& entry = entries[index];
+  if (entry.type == OpdsEntryType::BOOK && isSavedRow(index)) {
+    // Already on the SD card: open it instead of downloading it again. Leaving
+    // a catalog with Wi-Fi on reboots to Home (CatalogActivity::onExit), so
+    // reboot straight into the book instead, as the reader does after a sync.
+    std::string path = bookPath(entry);
+    APP_STATE.openEpubPath = path;
+    APP_STATE.saveToFile();
+    silentRestartToReader();  // no-op on touch boards: fall through
+    activityManager.goToReader(std::move(path));
+    return;
+  }
   entry.type == OpdsEntryType::BOOK ? openPublicationDetail(entry) : navigateToEntry(entry);
 }
 
@@ -190,6 +206,18 @@ const char* OpdsBookBrowserActivity::browserTitle() const {
 
 void OpdsBookBrowserActivity::buildScreen(UiScreen& screen) {
   screenHeader(screen, browserTitle());
+  if (state == State::DOWNLOADING && !prepareLine.empty()) {
+    catalogCenteredBlock(screen, {{tr(STR_OPDS_PREPARING), true},
+                                  {statusMessage.c_str()},
+                                  {prepareLine.c_str()},
+                                  {tr(STR_OPDS_BACK_TO_CANCEL)}});
+    return;
+  }
+  if (state == State::DOWNLOADING && copyingFromServer) {
+    catalogDownloadScreen(screen, statusMessage.c_str(), downloadProgress, downloadTotal, ACTION_CANCEL,
+                          tr(STR_OPDS_STEP_COPY));
+    return;
+  }
   if (buildStatusScreen(screen, /*boldError=*/false, /*showDownloadTotal=*/true)) return;
   buildBrowsingScreen(screen);
 }
@@ -279,7 +307,9 @@ void OpdsBookBrowserActivity::drawFooter() {
       const char* confirmLabel = tr(STR_OPEN);
       if (!entries.empty() && nav.selected >= 0 && nav.selected < static_cast<int>(entries.size()) &&
           entries[nav.selected].type == OpdsEntryType::BOOK) {
-        confirmLabel = entries[nav.selected].purchase ? tr(STR_OPDS_BUY) : tr(STR_DOWNLOAD);
+        confirmLabel = isSavedRow(nav.selected)       ? tr(STR_OPEN)
+                       : entries[nav.selected].purchase ? tr(STR_OPDS_BUY)
+                                                        : tr(STR_DOWNLOAD);
       }
       const char* searchLabel = (hasSearch() && nav.selected == 0) ? tr(STR_SEARCH) : tr(STR_DIR_UP);
       labels = mappedInput.mapLabels(tr(STR_BACK), confirmLabel, searchLabel, tr(STR_DIR_DOWN));
@@ -425,6 +455,8 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
 void OpdsBookBrowserActivity::rebuildRowItems() {
   rowItems.clear();
   rowItems.reserve(entries.size());
+  // One SD lookup per book row, once per feed load (not per repaint).
+  savedRows.assign(entries.size(), 0);
   for (const auto& entry : entries) {
     fui::ListItem item;
     // A group's "see all" self link carries no title of its own; the UI
@@ -435,6 +467,11 @@ void OpdsBookBrowserActivity::rebuildRowItems() {
     if (entry.type == OpdsEntryType::NAVIGATION) item.value = entry.detail.empty() ? ">" : entry.detail.c_str();
     // Purchases show their price in the value column.
     if (entry.type == OpdsEntryType::BOOK && entry.purchase && !entry.detail.empty()) item.value = entry.detail.c_str();
+    if (entry.type == OpdsEntryType::BOOK && !entry.purchase && !entry.lcpLicense &&
+        Storage.exists(bookPath(entry).c_str())) {
+      savedRows[rowItems.size()] = 1;
+      item.value = tr(STR_OPDS_SAVED);
+    }
     item.actionValue = static_cast<int16_t>(rowItems.size());
     rowItems.push_back(item);
   }
@@ -448,6 +485,7 @@ void OpdsBookBrowserActivity::releaseEntries() {
   closeRouting();
   std::vector<OpdsEntry>().swap(entries);
   std::vector<fui::ListItem>().swap(rowItems);
+  std::vector<uint8_t>().swap(savedRows);
 }
 
 void OpdsBookBrowserActivity::navigateToEntry(const OpdsEntry& entry) {
@@ -478,6 +516,15 @@ void OpdsBookBrowserActivity::navigateBack() {
 }
 
 void OpdsBookBrowserActivity::onBackButton() { navigateBack(); }
+
+std::string OpdsBookBrowserActivity::bookPath(const OpdsEntry& book) const {
+  std::string path;
+  path.reserve(96);
+  path += SETTINGS.opdsDownloadFolder;  // "" => SD root
+  path += '/';
+  path += opdsBookFilename(book.author, book.title, static_cast<OpdsFilenameFormat>(SETTINGS.opdsFilenameFormat));
+  return path;
+}
 
 // SD destination from the configured download folder + filename format.
 std::string OpdsBookBrowserActivity::downloadDestination(const OpdsEntry& book) const {
@@ -560,15 +607,115 @@ void OpdsBookBrowserActivity::downloadBook(const OpdsEntry& book) {
     releaseEntries();
   }
 
+  if (!waitForServerPrepare(downloadUrl)) return;
+
   const freeink::opds::HttpAuth dlAuth = opdsClient.downloadAuth();
   std::vector<HttpDownloader::Header> headers = dlAuth.headers;
   if (!dlAuth.bearer.empty()) headers.push_back({"Authorization", "Bearer " + dlAuth.bearer});
   // downloadFile() (CatalogActivity) releases font caches, checks the TLS heap
   // floor, and pumps cancel input during the transfer.
   const auto result = downloadFile(downloadUrl, filename, dlAuth.username, dlAuth.password, headers);
+  {
+    RenderLock lock;
+    copyingFromServer = false;
+  }
 
   if (result == HttpDownloader::OK && !verifyAndRegisterEpub(filename)) return;
   finishDownload(result);
+}
+
+bool OpdsBookBrowserActivity::waitForServerPrepare(const std::string& downloadUrl) {
+  static constexpr char GET_SEGMENT[] = "/opds/get/";
+  constexpr size_t ID_LEN = 32;
+  const size_t at = downloadUrl.find(GET_SEGMENT);
+  if (at == std::string::npos) return true;
+  const size_t idStart = at + sizeof(GET_SEGMENT) - 1;
+  // Length check first: compare() past the end would throw (abort here).
+  if (downloadUrl.size() < idStart + ID_LEN + 5 || downloadUrl.compare(idStart + ID_LEN, 5, ".epub") != 0) {
+    return true;
+  }
+  const std::string prepareUrl = downloadUrl.substr(0, at) + "/opds/prepare/" + downloadUrl.substr(idStart, ID_LEN);
+
+  constexpr unsigned long POLL_INTERVAL_MS = 2500;
+  constexpr unsigned long MAX_WAIT_MS = 15UL * 60 * 1000;
+  constexpr int MAX_MISSES = 4;  // consecutive failed polls before giving up
+  constexpr size_t MAX_STATUS_BYTES = 1024;
+
+  auto failWith = [this](const std::string& message) {
+    {
+      RenderLock lock;
+      prepareLine.clear();
+      state = State::ERROR;
+      errorMessage = message;
+    }
+    requestUpdate();
+  };
+
+  {
+    RenderLock lock;
+    prepareLine = tr(STR_WAITING_FOR_SERVER);
+  }
+  requestUpdate(true);
+
+  const unsigned long started = millis();
+  int misses = 0;
+  while (millis() - started < MAX_WAIT_MS) {
+    std::string body;
+    const bool fetched = HttpDownloader::fetchUrl(prepareUrl, [&body](const uint8_t* data, const size_t len) {
+      if (body.size() + len > MAX_STATUS_BYTES) return false;
+      body.append(reinterpret_cast<const char*>(data), len);
+      return true;
+    });
+    JsonDocument doc;
+    if (fetched && !deserializeJson(doc, body)) {
+      misses = 0;
+      const char* serverState = doc["state"] | "";
+      const char* line = doc["line"] | "";
+      if (strcmp(serverState, "ready") == 0) {
+        RenderLock lock;
+        prepareLine.clear();
+        copyingFromServer = true;
+        return true;
+      }
+      if (strcmp(serverState, "error") == 0) {
+        failWith(*line ? line : tr(STR_DOWNLOAD_FAILED));
+        return false;
+      }
+      if (*line) {
+        {
+          RenderLock lock;
+          prepareLine = line;
+        }
+        requestUpdate(true);
+      }
+    } else if (++misses >= MAX_MISSES) {
+      failWith(tr(STR_OPDS_SERVER_UNREACHABLE));
+      return false;
+    }
+
+    // Sleep until the next poll while watching for Back / Home / Cancel.
+    const unsigned long waitStart = millis();
+    while (millis() - waitStart < POLL_INTERVAL_MS) {
+      mappedInput.update(true);
+      routeTouch(mappedInput);
+      const bool home = mappedInput.wasHomeGesture();
+      if (home || cancelDownload || mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+        {
+          RenderLock lock;
+          prepareLine.clear();
+        }
+        if (home) {
+          onGoHome();
+        } else {
+          downloadFinished(true);
+        }
+        return false;
+      }
+      delay(50);
+    }
+  }
+  failWith(tr(STR_DOWNLOAD_FAILED));
+  return false;
 }
 
 // LCP acquisition: the href is a small license document (.lcpl), not the

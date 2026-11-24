@@ -16,6 +16,7 @@
 #include <HalTiltSensor.h>
 #include <I18n.h>
 #include <Logging.h>
+#include <Preferences.h>
 #include <SPI.h>
 #include <TrustedTime.h>
 #include <VectorFontSupport.h>
@@ -563,6 +564,48 @@ void setupDisplayAndFonts(bool seamless = false) {
   LOG_DBG("MAIN", "Fonts setup");
 }
 
+// The TTC build already has Wi-Fi credentials in NVS. Seed a fresh book
+// setup once so CrossPoint can use its regular Wi-Fi picker and OPDS browser.
+static bool setUpFirstBookCatalog() {
+  WIFI_STORE.loadFromFile();
+  if (!Storage.exists(WifiCredentialStore::getFilePath())) {
+    Preferences ttc;
+    if (ttc.begin("ttc", true)) {
+      const auto ssid = ttc.getString("ssid");
+      if (!ssid.isEmpty() && !WIFI_STORE.addCredential(ssid.c_str(), ttc.getString("pass").c_str())) {
+        LOG_ERR("BOOK", "Could not save existing TTC Wi-Fi settings");
+        return false;
+      }
+    }
+  }
+
+  if (Storage.exists(OpdsServerStore::getFilePath())) return false;
+
+  OpdsServer catalog;
+  catalog.name = "Project Gutenberg";
+  catalog.url = "https://www.gutenberg.org/ebooks/search.opds/";
+  if (!OPDS_STORE.addServer(catalog)) {
+    LOG_ERR("BOOK", "Could not save the starter book catalog");
+    return false;
+  }
+  return WIFI_STORE.getCredentialCount() > 0;
+}
+
+// Open one File Transfer session for USB-assisted Libby setup. Remember the
+// completed launch so disabling plugins later remains the user's choice.
+static bool startLibbySetupOnce() {
+  Preferences ttc;
+  if (!ttc.begin("ttc", false) || ttc.getBool("libby_setup", false)) return false;
+  if (!SETTINGS.pluginsEnabled) {
+    SETTINGS.pluginsEnabled = 1;
+    if (!SETTINGS.saveToFile()) {
+      SETTINGS.pluginsEnabled = 0;
+      return false;
+    }
+  }
+  return ttc.putBool("libby_setup", true) != 0;
+}
+
 void setup() {
   BoardConfig::holdPowerRails();
 
@@ -754,6 +797,12 @@ void setup() {
   const BootResume resume = isSilentReboot         ? BootResume::Silent
                             : isPersistedSleepWake ? BootResume::SplashlessWake
                                                    : BootResume::Splash;
+  const bool starterCatalogSaved =
+      resume == BootResume::Splash && !recoveryFirmwareMode && !rebootedFromPanic && setUpFirstBookCatalog();
+  const bool openStarterCatalog = starterCatalogSaved && APP_STATE.openEpubPath.empty() &&
+                                  !mappedInputManager.isPressed(MappedInputManager::Button::Back);
+  const bool openLibbySetup = resume == BootResume::Splash && !recoveryFirmwareMode && !rebootedFromPanic &&
+                              !mappedInputManager.isPressed(MappedInputManager::Button::Back) && startLibbySetupOnce();
   bool allowFastInitialReaderRefresh = false;
   bool needsWakeRefresh = false;
 
@@ -812,6 +861,10 @@ void setup() {
     // through to the sleep-wake "resume reader" logic, which fires on stale
     // openEpubPath + lastSleepFromReader from a prior session.
     activityManager.goHome();
+  } else if (openLibbySetup) {
+    activityManager.goToJoinNetwork();
+  } else if (openStarterCatalog) {
+    activityManager.goToBrowser();
   } else if (APP_STATE.openEpubPath.empty() || !APP_STATE.lastSleepFromReader ||
              mappedInputManager.isPressed(MappedInputManager::Button::Back) || APP_STATE.readerActivityLoadCount > 0) {
     // Boot to home screen if no book is open, last sleep was not from reader, back button is held, or reader activity

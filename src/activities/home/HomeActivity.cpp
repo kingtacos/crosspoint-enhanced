@@ -23,11 +23,14 @@
 #include "MappedInputManager.h"
 #include "OpdsServerStore.h"
 #include "RecentBooksStore.h"
+#include "activities/browser/OpenLibraryActivity.h"
+#include "activities/network/TtcDeparturesActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
 
 int HomeActivity::getMenuItemCount() const {
-  int count = 4;  // File Browser, Library, File transfer, Settings
+  int count = 5;  // File Browser, Library, File Transfer, Settings, TTC Departures
+  if (hasAnnasArchive) count++;
   if (!recentBooks.empty()) {
     count += recentBooks.size();
   }
@@ -234,6 +237,8 @@ void HomeActivity::onEnter() {
   // even when no SD plugins are installed yet so Plugin Hub can be installed
   // from inside the Plugins screen (or users can sideload plugins manually).
   hasPlugins = SETTINGS.pluginsEnabled != 0;
+  // Standalone Open Library + LibGen browser runs directly on the X4.
+  hasAnnasArchive = true;
 
   const auto& metrics = UITheme::getInstance().getMetrics();
   if (UITheme::getInstance().hasCoverGridHome()) {
@@ -246,11 +251,11 @@ void HomeActivity::onEnter() {
   if (coverGridUi) {
     fillCoverGridFromLibrary();
     resolveGridCoverPaths();
-    coverGridUi->begin(recentBooks, hasLibrarySlot(), hasContinueReading);
+    coverGridUi->begin(recentBooks, hasLibrarySlot(), hasContinueReading, hasAnnasArchive);
   }
 
   const auto base = static_cast<int>(recentBooks.size());
-  selectorIndex = initialMenuItem == HomeMenuItem::NONE ? 0 : base + menuItemToIndex(initialMenuItem, hasLibrarySlot());
+  selectorIndex = initialMenuItem == HomeMenuItem::NONE ? 0 : base + menuItemToIndex(initialMenuItem, hasLibrarySlot(), hasAnnasArchive);
 
   // Trigger first update
   requestUpdate();
@@ -311,7 +316,7 @@ void HomeActivity::loop() {
       return;
     }
     const int menuIndex = selectorIndex - static_cast<int>(recentBooks.size());
-    switch (indexToMenuItem(menuIndex, hasLibrarySlot())) {
+    switch (indexToMenuItem(menuIndex, hasLibrarySlot(), hasAnnasArchive)) {
       case HomeMenuItem::FILE_BROWSER:
         onFileBrowserOpen();
         break;
@@ -327,7 +332,17 @@ void HomeActivity::loop() {
       case HomeMenuItem::SETTINGS_MENU:
         onSettingsOpen();
         break;
-      default:
+      case HomeMenuItem::TTC_DEPARTURES:
+        if (auto board = makeUniqueNoThrow<TtcDeparturesActivity>(renderer, mappedInput)) {
+          activityManager.replaceActivity(std::move(board));
+        }
+        break;
+      case HomeMenuItem::ANNAS_ARCHIVE:
+        if (auto browser = makeUniqueNoThrow<OpenLibraryActivity>(renderer, mappedInput)) {
+          activityManager.replaceActivity(std::move(browser));
+        }
+        break;
+      case HomeMenuItem::NONE:
         break;
     }
   };
@@ -480,8 +495,7 @@ void HomeActivity::render(RenderLock&&) {
     const auto labels = mappedInput.mapLabels(hasContinueReading ? tr(STR_RESUME) : "", tr(STR_SELECT),
                                               tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT));
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-    renderer.displayBuffer(cleanInitialRefresh && !firstRenderDone ? HalDisplay::HALF_REFRESH
-                                                                   : HalDisplay::FAST_REFRESH);
+    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
     // Slot heights are recorded during the draw above; a change (first layout
     // pass, orientation switch) means the paths must point at those sizes and
     // any missing thumbs must be generated. Refreshing the paths right away
@@ -491,9 +505,23 @@ void HomeActivity::render(RenderLock&&) {
       coverGridUi->refreshCoverPaths();
       recentsLoaded = false;
     }
+    // Check if every recent book's cover thumb is already cached on SD so we
+    // don't waste 1-2 extra e-ink refreshes on every Home visit.
+    auto allGridCoversCached = [&]() {
+      const int h = coverGridUi->thumbHeightFor();
+      for (const auto& book : recentBooks) {
+        if (book.coverBmpPath.empty()) return false;
+        if (!Storage.exists(UITheme::getCoverThumbPath(book.coverBmpPath, h).c_str())) return false;
+      }
+      return true;
+    };
     if (!firstRenderDone) {
       firstRenderDone = true;
-      requestUpdate();
+      if (allGridCoversCached()) {
+        recentsLoaded = true;
+      } else {
+        requestUpdate();
+      }
     } else if (!recentsLoaded && !recentsLoading) {
       loadRecentCovers(CoverGridHomeUi::THUMB_HEIGHT);
       coverGridUi->refreshCoverPaths();
@@ -523,15 +551,25 @@ void HomeActivity::render(RenderLock&&) {
                           recentBooks, selectorIndex, coverRendered, coverBufferStored, bufferRestored,
                           std::bind(&HomeActivity::storeCoverBuffer, this));
 
-  // Build menu items dynamically
-  std::vector<const char*> menuItems = {tr(STR_BROWSE_FILES), tr(STR_LIBRARY), tr(STR_FILE_TRANSFER),
-                                        tr(STR_SETTINGS_TITLE)};
-  std::vector<UIIcon> menuIcons = {Folder, Library, Transfer, Settings};
-
-  if (hasLibrarySlot()) {
-    menuItems.insert(menuItems.begin() + 2, hasPlugins ? tr(STR_PLUGINS) : tr(STR_OPDS_BROWSER));
-    menuIcons.insert(menuIcons.begin() + 2, Plugins);
+  // Build menu items dynamically: Library first, Open Library second.
+  std::vector<const char*> menuItems = {tr(STR_LIBRARY)};
+  std::vector<UIIcon> menuIcons = {Library};
+  if (hasAnnasArchive) {
+    menuItems.push_back(tr(STR_OPEN_LIBRARY));
+    menuIcons.push_back(Book);
   }
+  menuItems.push_back(tr(STR_BROWSE_FILES));
+  menuIcons.push_back(Folder);
+  if (hasLibrarySlot()) {
+    menuItems.push_back(hasPlugins ? tr(STR_PLUGINS) : tr(STR_OPDS_BROWSER));
+    menuIcons.push_back(Plugins);
+  }
+  menuItems.push_back(tr(STR_FILE_TRANSFER));
+  menuIcons.push_back(Transfer);
+  menuItems.push_back(tr(STR_SETTINGS_TITLE));
+  menuIcons.push_back(Settings);
+  menuItems.push_back(tr(STR_TTC_DEPARTURES));
+  menuIcons.push_back(Recent);
 
   if (metrics.homeContinueReadingInMenu && !recentBooks.empty()) {
     // Insert Continue Reading at the top if enabled in theme
@@ -553,11 +591,24 @@ void HomeActivity::render(RenderLock&&) {
                                             tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 
-  renderer.displayBuffer(cleanInitialRefresh && !firstRenderDone ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH);
+  renderer.displayBuffer(HalDisplay::FAST_REFRESH);
 
   if (!firstRenderDone) {
     firstRenderDone = true;
-    requestUpdate();
+    const int themeThumbHeight = GUI.homeCoverThumbHeight(renderer);
+    const int h = themeThumbHeight > 0 ? themeThumbHeight : metrics.homeCoverHeight;
+    bool allCached = true;
+    for (const auto& book : recentBooks) {
+      if (!book.coverBmpPath.empty() && !Storage.exists(UITheme::getCoverThumbPath(book.coverBmpPath, h).c_str())) {
+        allCached = false;
+        break;
+      }
+    }
+    if (allCached) {
+      recentsLoaded = true;
+    } else {
+      requestUpdate();
+    }
   } else if (!recentsLoaded && !recentsLoading) {
     recentsLoading = true;
     const int themeThumbHeight = GUI.homeCoverThumbHeight(renderer);

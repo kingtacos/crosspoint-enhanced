@@ -56,6 +56,11 @@ class CatalogActivity : public UiListActivity {
            state == State::LOADING || state == State::DOWNLOADING || state == State::AUTH;
   }
   static bool wifiConnected();
+  // Start connecting silently to the last saved Wi-Fi without launching the
+  // network-scan picker UI. Returns false only if no saved credentials exist.
+  static bool startSavedWifiAsync();
+  // Wait briefly for an in-flight saved Wi-Fi connection (or start one).
+  bool waitForSavedWifi(unsigned long timeoutMs = 7000);
   void fail(StrId message);
   void beginLoading();
   void checkAndConnectWifi();

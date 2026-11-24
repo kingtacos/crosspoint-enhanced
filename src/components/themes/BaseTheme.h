@@ -187,7 +187,9 @@ constexpr ThemeMetrics values = {.batteryWidth = 15,
                                  .scrollBarRightOffset = 5,
                                  .homeTopPadding = 40,
                                  .homeCoverHeight = 400,
-                                 .homeCoverTileHeight = 400,
+                                 // One menu row (45 + 8) shorter so all seven Home
+                                 // items (with TTC and Open Library) fit on the X4.
+                                 .homeCoverTileHeight = 323,
                                  .homeRecentBooksCount = 1,
                                  .homeContinueReadingInMenu = false,
                                  .homeMenuTopOffset = 10,

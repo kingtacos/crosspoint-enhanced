@@ -10,10 +10,12 @@
 
 #include "MappedInputManager.h"
 #include "UITheme.h"
+#include "fontIds.h"
 #include "icons/blocks.h"
 #include "icons/book.h"
 #include "icons/folder.h"
 #include "icons/library.h"
+#include "icons/recent.h"
 #include "icons/settings2.h"
 #include "icons/transfer.h"
 #include "util/BookProgress.h"
@@ -30,9 +32,10 @@ constexpr int COVER_ROW_EXTRA_HEIGHT = 8;
 CoverGridHomeUi::CoverGridHomeUi(GfxRenderer& renderer)
     : UiAppHost(renderer), coverCache(renderer), renderer(renderer) {}
 
-void CoverGridHomeUi::begin(const std::vector<RecentBook>& recent, bool opds, bool continuing) {
+void CoverGridHomeUi::begin(const std::vector<RecentBook>& recent, bool opds, bool continuing, bool annas) {
   books = &recent;
   hasOpds = opds;
+  hasAnnas = annas;
   hasContinueReading = continuing;
   if (!recent.empty()) coverCache.begin();
   resetUi();
@@ -114,9 +117,12 @@ void CoverGridHomeUi::draw(UiScreen& screen) {
   // position in drawHeaderBand); the slot doubles as padding above the heading.
   screen.takeTop(UITheme::getInstance().getMetrics().batteryBarHeight, theme.spaceSm);
   // Button boards run tighter above the tabs to make room for the top step.
-  const int16_t tabGap = BoardConfig::hasTouch() ? theme.spaceSm : static_cast<int16_t>(4);
+  const int16_t tabGap = BoardConfig::hasTouch() ? theme.spaceSm : static_cast<int16_t>(2);
   const auto& board = BoardConfig::ACTIVE;
   auto tabRect = screen.takeBottom(UITheme::getInstance().getMetrics().coverGridTabBarHeight, tabGap);
+  // Reserve a slim strip directly above the icon bar for the selected tab's name.
+  const int16_t labelH = static_cast<int16_t>(renderer.getLineHeight(UI_10_FONT_ID));
+  const auto tabLabelRect = screen.takeBottom(labelH, 2);
   // The board's tab height sits at the bottom of the theme's slot, then its
   // offset lower; the slot itself is unchanged, so the grid keeps its size.
   const auto tabHeight = static_cast<int16_t>(tabRect.height * board.tabBarHeightPct / 100);
@@ -129,8 +135,36 @@ void CoverGridHomeUi::draw(UiScreen& screen) {
     rect.width = width;
     return rect;
   };
+  const auto drawSelectedTabLabel = [&]() {
+    // Crisp 1px divider separating the cover grid from the bottom dock.
+    const fui::Rect frameRect = screen.frame().screen();
+    screen.target().fill(fui::Rect{static_cast<int16_t>(frameRect.x + 18), static_cast<int16_t>(tabLabelRect.y - 4),
+                                   static_cast<int16_t>(frameRect.width - 36), 1},
+                         fui::Paint::solid(fui::Color::Black));
+    if (!books || selected < static_cast<int>(books->size())) return;
+    static constexpr StrId TAB_LABELS[] = {StrId::STR_LIBRARY,      StrId::STR_OPEN_LIBRARY, StrId::STR_BROWSE_FILES,
+                                           StrId::STR_OPDS_BROWSER, StrId::STR_FILE_TRANSFER, StrId::STR_SETTINGS_TITLE,
+                                           StrId::STR_TTC_DEPARTURES};
+    const int target = selected - static_cast<int>(books->size());
+    int visible = 0;
+    int slot = -1;
+    for (int i = 0; i < static_cast<int>(std::size(TAB_LABELS)); ++i) {
+      if (i == 1 && !hasAnnas) continue;
+      if (i == 3 && !hasOpds) continue;
+      if (visible++ == target) {
+        slot = i;
+        break;
+      }
+    }
+    if (slot < 0) return;
+    const char* label = I18N.get(TAB_LABELS[slot]);
+    const int w = renderer.getTextWidth(UI_10_FONT_ID, label, EpdFontFamily::BOLD);
+    renderer.drawText(UI_10_FONT_ID, tabLabelRect.x + (tabLabelRect.width - w) / 2, tabLabelRect.y, label, true,
+                      EpdFontFamily::BOLD);
+  };
   if (books->empty()) {
     drawTabs(screen, fitTabWidth(tabRect.inset(fui::Insets{0, COVER_CELL_INSET, 0, COVER_CELL_INSET})));
+    drawSelectedTabLabel();
     drawEmpty(screen);
     drawHeaderBand();
     return;
@@ -151,6 +185,7 @@ void CoverGridHomeUi::draw(UiScreen& screen) {
   tabRect.x = gridBounds.x + grid.cellInset.left;
   tabRect.width = gridBounds.width - grid.cellInset.left - grid.cellInset.right;
   drawTabs(screen, fitTabWidth(tabRect));
+  drawSelectedTabLabel();
   drawHeaderBand();
 }
 
@@ -283,10 +318,12 @@ void CoverGridHomeUi::drawGrid(UiScreen& screen) {
 }
 
 void CoverGridHomeUi::drawTabs(UiScreen& screen, fui::Rect rect) {
-  static constexpr const uint8_t* ICONS[] = {FolderIcon, LibraryIcon, BlocksIcon, TransferIcon, Settings2Icon};
+  static constexpr const uint8_t* ICONS[] = {LibraryIcon,  BookIcon,      FolderIcon, BlocksIcon,
+                                             TransferIcon, Settings2Icon, RecentIcon};
   int count = 0;
-  for (int i = 0; i < 5; ++i) {
-    if (i == 2 && !hasOpds) continue;
+  for (size_t i = 0; i < tabItems.size(); ++i) {
+    if (i == 1 && !hasAnnas) continue;
+    if (i == 3 && !hasOpds) continue;
     auto& tab = tabItems[count];
     tab.value = books->size() + count;
     tab.selected = selected == tab.value;
@@ -302,14 +339,25 @@ void CoverGridHomeUi::drawTabs(UiScreen& screen, fui::Rect rect) {
   tabs.iconPainterUserData = this;
   tabs.iconPainter = [](fui::DrawTarget&, fui::Rect iconRect, const fui::TabItem& tab, uint8_t, void* user) {
     const auto& self = *static_cast<CoverGridHomeUi*>(user);
-    const int index = tab.value - static_cast<int>(self.books->size());
-    const int icon = !self.hasOpds && index >= 2 ? index + 1 : index;
-    self.renderer.drawIcon(ICONS[icon], iconRect.x, iconRect.y, iconRect.width);
+    const int target = tab.value - static_cast<int>(self.books->size());
+    int visible = 0;
+    int slot = -1;
+    for (int i = 0; i < static_cast<int>(std::size(ICONS)); ++i) {
+      if (i == 1 && !self.hasAnnas) continue;
+      if (i == 3 && !self.hasOpds) continue;
+      if (visible++ == target) {
+        slot = i;
+        break;
+      }
+    }
+    if (slot >= 0) {
+      self.renderer.drawIcon(ICONS[slot], iconRect.x, iconRect.y, iconRect.width);
+    }
     return true;
   };
-  // No pill fill; the underline marks the selected tab.
+  // No pill fill; a crisp 3px underline marks the selected tab.
   tabs.tabStyles.explicitlySet = true;
-  tabs.selectedUnderline = 2;
+  tabs.selectedUnderline = 3;
   tabs.distributedSlotWidth = 0;
   fui::tabBar(screen.frame(), rect, tabs);
 }

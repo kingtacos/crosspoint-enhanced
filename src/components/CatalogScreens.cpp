@@ -94,8 +94,20 @@ void catalogCenteredBlock(UiAppHost::UiScreen& screen, const std::initializer_li
   }
 }
 
+namespace {
+// "1.2 MB" / "640 KB" into buf.
+void formatSize(char* buf, const size_t len, const size_t bytes) {
+  if (bytes >= 1024 * 1024) {
+    snprintf(buf, len, "%u.%u MB", static_cast<unsigned>(bytes >> 20),
+             static_cast<unsigned>((bytes >> 10) % 1024 * 10 / 1024));
+  } else {
+    snprintf(buf, len, "%u KB", static_cast<unsigned>(bytes >> 10));
+  }
+}
+}  // namespace
+
 void catalogDownloadScreen(UiAppHost::UiScreen& screen, const char* status, const size_t progress, const size_t total,
-                           const fui::ActionId cancelAction) {
+                           const fui::ActionId cancelAction, const char* heading) {
   // Centered block: status line, item title, progress, optional cancel.
   const auto& theme = screen.theme();
   fui::TextStyle centered = theme.bodyText;
@@ -112,11 +124,13 @@ void catalogDownloadScreen(UiAppHost::UiScreen& screen, const char* status, cons
   title.maxLines = 2;
   const int16_t titleH = static_cast<int16_t>(lh * 2);
   const int16_t pad = static_cast<int16_t>(UITheme::getInstance().getMetrics().contentSidePadding);
-  const int16_t blockH = static_cast<int16_t>(lh + titleH + progressH + btnH + gap * (withCancel ? 3 : 2));
+  // Known total: a "1.2 / 1.9 MB · 63%" line under the bar.
+  const int16_t detailH = showBytes ? 0 : static_cast<int16_t>(lh + gap);
+  const int16_t blockH = static_cast<int16_t>(lh + titleH + progressH + detailH + btnH + gap * (withCancel ? 3 : 2));
   const fui::Rect body = screen.body();
   if (body.height > blockH) screen.spacer(static_cast<int16_t>((body.height - blockH) / 2));
 
-  screen.target().text(screen.takeTop(lh, gap), tr(STR_DOWNLOADING), centered);
+  screen.target().text(screen.takeTop(lh, gap), heading ? heading : tr(STR_DOWNLOADING), centered);
   screen.target().text(screen.takeTop(titleH, gap).inset(fui::Insets{0, pad, 0, pad}), status, title);
 
   const fui::Rect progressArea = screen.takeTop(progressH, gap).inset(fui::Insets{0, 50, 0, 50});
@@ -127,14 +141,18 @@ void catalogDownloadScreen(UiAppHost::UiScreen& screen, const char* status, cons
     progressProps.border = fui::Paint::solid(fui::Color::Black);
     progressProps.borderWidth = 1;
     fui::progressBar(screen.frame(), progressArea, progressProps);
+    char done[16], all[16], detail[48];
+    formatSize(done, sizeof(done), progress);
+    formatSize(all, sizeof(all), total);
+    const unsigned percent = static_cast<unsigned>(static_cast<uint64_t>(progress) * 100 / total);
+    snprintf(detail, sizeof(detail), "%s / %s \xC2\xB7 %u%%", done, all, percent);
+    screen.target().text(screen.takeTop(lh, gap), detail, centered);
+  } else if (progress == 0) {
+    // Nothing received yet: the server is still preparing its answer.
+    screen.target().text(progressArea, tr(STR_WAITING_FOR_SERVER), centered);
   } else {
     char bytes[24];
-    if (progress >= 1024 * 1024) {
-      snprintf(bytes, sizeof(bytes), "%u.%u MB", static_cast<unsigned>(progress >> 20),
-               static_cast<unsigned>((progress >> 10) % 1024 * 10 / 1024));
-    } else {
-      snprintf(bytes, sizeof(bytes), "%u KB", static_cast<unsigned>(progress >> 10));
-    }
+    formatSize(bytes, sizeof(bytes), progress);
     screen.target().text(progressArea, bytes, centered);
   }
 

@@ -5,10 +5,12 @@
 #include <FreeInkUIIcon.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <Preferences.h>
 #include <WiFi.h>
 
 #include "MappedInputManager.h"
 #include "SilentRestart.h"
+#include "WifiCredentialStore.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/CatalogScreens.h"
@@ -23,14 +25,60 @@ void CatalogActivity::onEnter() {
 void CatalogActivity::onExit() {
   Activity::onExit();
   if (WiFi.getMode() != WIFI_MODE_NULL) {
-    WiFi.disconnect(false);
-    delay(30);
-    silentRestart();
+    WiFi.disconnect(true, false);
+    WiFi.mode(WIFI_OFF);
+    delay(20);
+    // Only force a silent restart if heap is actually low or fragmented.
+    if (ESP.getFreeHeap() < 80000 || ESP.getMaxAllocHeap() < 40000) {
+      silentRestart();
+    }
   }
 }
 
 bool CatalogActivity::wifiConnected() {
   return WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0, 0, 0, 0);
+}
+
+bool CatalogActivity::startSavedWifiAsync() {
+  if (wifiConnected()) return true;
+  WIFI_STORE.loadFromFile();
+  std::optional<WifiCredential> creds = WIFI_STORE.findCredential(WIFI_STORE.getLastConnectedSsid());
+  if (!creds) creds = WIFI_STORE.getCredentialAt(0);
+  if (!creds) {
+    Preferences prefs;
+    if (prefs.begin("ttc", true)) {
+      WifiCredential saved{prefs.getString("ssid").c_str(), prefs.getString("pass").c_str()};
+      if (!saved.ssid.empty()) creds = std::move(saved);
+    }
+  }
+  if (!creds || creds->ssid.empty()) return false;
+
+  if (WiFi.getMode() != WIFI_STA) {
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_STA);
+  }
+  WiFi.setSleep(false);
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.begin(creds->ssid.c_str(), creds->password.c_str());
+  }
+  return true;
+}
+
+bool CatalogActivity::waitForSavedWifi(const unsigned long timeoutMs) {
+  if (wifiConnected()) return true;
+  if (!startSavedWifiAsync()) return false;
+  const unsigned long start = millis();
+  while (millis() - start < timeoutMs) {
+    if (wifiConnected()) return true;
+    const wl_status_t st = WiFi.status();
+    if (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL) return false;
+    mappedInput.update(true);
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back) || mappedInput.wasHomeGesture()) {
+      return false;
+    }
+    delay(40);
+  }
+  return wifiConnected();
 }
 
 void CatalogActivity::fail(const StrId message) {
@@ -46,10 +94,20 @@ void CatalogActivity::beginLoading() {
 }
 
 void CatalogActivity::checkAndConnectWifi() {
-  if (wifiConnected())
+  if (wifiConnected()) {
     startBrowse();
-  else
-    launchWifiSelection();
+    return;
+  }
+  if (startSavedWifiAsync()) {
+    state = State::LOADING;
+    statusMessage = tr(STR_CONNECTING);
+    requestUpdate(true);
+    if (waitForSavedWifi(7000)) {
+      startBrowse();
+      return;
+    }
+  }
+  launchWifiSelection();
 }
 
 void CatalogActivity::launchWifiSelection() {

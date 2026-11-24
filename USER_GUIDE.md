@@ -98,7 +98,7 @@ To reboot the device (for example after a firmware update or if it's frozen), pr
 
 ### First Launch
 
-Upon turning the device on for the first time, you will be placed on the **[Home](#31-home-screen)** screen.
+On first launch, CrossPoint opens **[Home](#31-home-screen)**. When this build adds its first book catalog and finds saved Wi-Fi, it opens **Project Gutenberg** automatically. Hold **Back** during startup to go to Home. On later launches, open **OPDS Browser** from Home to browse and download books.
 
 > [!NOTE]
 > On subsequent restarts, the firmware will automatically reopen the last book you were reading.
@@ -110,6 +110,12 @@ Upon turning the device on for the first time, you will be placed on the **[Home
 ### 3.1 Home Screen
 
 The Home screen is the main entry point to the firmware. From here you can navigate to **[Reading Mode](#4-reading-mode)** with the most recently read book, **[Browse Files](#33-browse-files-screen)**, the **[Library](#34-library-screen)**, **[File Transfer](#35-file-transfer-screen)**, or **[Settings](#36-settings)**.
+
+#### TTC Departures
+
+Open **TTC Departures** from Home or select the **TTC** tab on the cover-grid Home screen. The board uses the stops saved by the standalone TTC firmware and refreshes over Wi-Fi every minute while open. Press **Confirm** to refresh now, **Left/Right** to change pages, and **Back** to return to Home.
+
+Installing this build requires CrossPoint's 16 MB partition layout. Preserve the existing NVS partition during installation to carry over the stops and Wi-Fi settings. The standalone USB configuration script targets the standalone firmware. Stock CrossPoint updates replace this custom build.
 
 ### 3.2 Reading Mode
 

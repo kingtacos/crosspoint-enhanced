@@ -1431,20 +1431,27 @@ bool EpubReaderActivity::pageTurn(bool isForwardTurn) {
     clearDeferredReposition();
   }
   if (isForwardTurn) {
+    const unsigned long now = millis();
+    if (lastPageTurnTime > 0 && now > lastPageTurnTime) {
+      const unsigned long dt = now - lastPageTurnTime;
+      if (dt >= 3000 && dt <= 180000) {
+        emaPageTurnMs = emaPageTurnMs * 0.75f + static_cast<float>(dt) * 0.25f;
+      }
+    }
     if (section->currentPage < section->pageCount - 1 || section->isBuilding()) {
       section->currentPage++;
-      lastPageTurnTime = millis();
+      lastPageTurnTime = now;
       return true;
     } else if (currentSpineIndex + 1 < epub->getSpineItemsCount()) {
       RenderLock lock;
       nextPageNumber = 0;
       currentSpineIndex++;
       section.reset();
-      lastPageTurnTime = millis();
+      lastPageTurnTime = now;
       return true;
     } else {
       currentSpineIndex = epub->getSpineItemsCount();
-      lastPageTurnTime = millis();
+      lastPageTurnTime = now;
       return true;
     }
   } else {
@@ -2464,6 +2471,12 @@ void EpubReaderActivity::renderStatusBar() const {
     }
   } else if (sb.titleMode == CrossPointSettings::STATUS_BAR_TITLE::BOOK_TITLE) {
     title = epub ? epub->getTitle() : "";
+  }
+
+  if (note == bleturner::LinkNote::None && !automaticPageTurnActive && pageCount > currentPage) {
+    const int minsLeft = std::max(1, static_cast<int>(std::lround((pageCount - currentPage) * (emaPageTurnMs / 60000.0f))));
+    const std::string eta = "~" + std::to_string(minsLeft) + "m";
+    title = title.empty() ? eta : (title + " · " + eta);
   }
 
   GUI.drawStatusBar(renderer, bookProgress, currentPage, pageCount, title, 0, textYOffset, true, currentPageBookmarked,
