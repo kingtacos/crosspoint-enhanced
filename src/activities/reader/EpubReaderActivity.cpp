@@ -2481,6 +2481,34 @@ void EpubReaderActivity::renderStatusBar() const {
 
   GUI.drawStatusBar(renderer, bookProgress, currentPage, pageCount, title, 0, textYOffset, true, currentPageBookmarked,
                     section ? section->isBuilding() : false);
+
+  // Kindle/Kobo-style chapter tick marks along the book progress bar.
+  if (epub && sb.showsProgressBar() && sb.progressBarMode == CrossPointSettings::STATUS_BAR_PROGRESS_BAR::BOOK_PROGRESS) {
+    const int spineCount = epub->getSpineItemsCount();
+    if (spineCount > 1) {
+      int mTop, mRight, mBottom, mLeft;
+      renderer.getOrientedViewableTRBL(&mTop, &mRight, &mBottom, &mLeft);
+      const int barW = renderer.getScreenWidth();
+      const int barY = renderer.getScreenHeight() - mBottom - sb.progressBarHeightPx + 1;
+      const int barH = std::max(2, sb.progressBarHeightPx + mBottom - 1);
+      const int filledX = std::clamp(static_cast<int>(barW * bookProgress / 100.0f), 0, barW);
+
+      // Subtle 1px track hairline across the remaining unread portion.
+      if (filledX < barW) {
+        renderer.fillRect(filledX, barY + barH - 1, barW - filledX, 1, true);
+      }
+
+      int lastTickX = -10;
+      const int step = std::max(1, spineCount / 64);
+      for (int i = 1; i < spineCount; i += step) {
+        const int tickX = static_cast<int>(epub->calculateProgress(i, 0.0f) * barW);
+        if (tickX <= 2 || tickX >= barW - 2 || tickX - lastTickX < 6) continue;
+        lastTickX = tickX;
+        const bool inFilled = tickX < filledX;
+        renderer.fillRect(tickX, barY, 2, barH, !inFilled);
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

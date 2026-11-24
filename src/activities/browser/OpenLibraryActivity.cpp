@@ -32,6 +32,7 @@ constexpr char SLUM_STATUS_URL[] = "http://open-slum.org/status.json";
 constexpr char CACHE_DIR[] = "/.crosspoint/cache";
 constexpr char MIRRORS_CACHE_PATH[] = "/.crosspoint/cache/libgen_mirrors.txt";
 constexpr char LAST_LIST_CACHE_PATH[] = "/.crosspoint/cache/ol_last_list.txt";
+constexpr char RECENT_SEARCHES_PATH[] = "/.crosspoint/cache/ol_recent.txt";
 
 struct ShelfDef {
   const char* title;
@@ -45,19 +46,19 @@ constexpr ShelfDef SHELVES[] = {
     {"Trending this week", "http://openlibrary.org/trending/weekly.json?limit=15"},
     {"Fiction",
      "http://openlibrary.org/search.json?subject=fiction&sort=readinglog&limit=15"
-     "&fields=title,author_name,first_publish_year"},
+     "&fields=title,author_name,first_publish_year,key"},
     {"Sci-Fi & Fantasy",
      "http://openlibrary.org/search.json?subject=science_fiction&sort=readinglog&limit=15"
-     "&fields=title,author_name,first_publish_year"},
+     "&fields=title,author_name,first_publish_year,key"},
     {"Non-fiction",
      "http://openlibrary.org/search.json?subject=nonfiction&sort=readinglog&limit=15"
-     "&fields=title,author_name,first_publish_year"},
+     "&fields=title,author_name,first_publish_year,key"},
     {"History",
      "http://openlibrary.org/search.json?subject=history&sort=readinglog&limit=15"
-     "&fields=title,author_name,first_publish_year"},
+     "&fields=title,author_name,first_publish_year,key"},
     {"Mystery & Thriller",
      "http://openlibrary.org/search.json?subject=mystery&sort=readinglog&limit=15"
-     "&fields=title,author_name,first_publish_year"},
+     "&fields=title,author_name,first_publish_year,key"},
 };
 
 std::string urlEncode(const std::string& input) {
@@ -238,6 +239,8 @@ struct OlParseCtx {
     if (!c->inBookObj) return;
     if (c->depth == c->itemsArrayDepth + 1 && c->currentKey == "title" && c->cur.title.empty()) {
       c->cur.title.assign(val, std::min<size_t>(len, 140));
+    } else if (c->depth == c->itemsArrayDepth + 1 && c->currentKey == "key" && c->cur.workKey.empty()) {
+      c->cur.workKey.assign(val, std::min<size_t>(len, 48));
     } else if (c->depth == c->authorArrayDepth && c->cur.author.empty()) {
       c->cur.author.assign(val, std::min<size_t>(len, 80));
     }
@@ -249,6 +252,61 @@ struct OlParseCtx {
       c->cur.year.assign(val, std::min<size_t>(len, 8));
     }
   }
+  static void onBool(void*, bool) {}
+  static void onNull(void*) {}
+};
+
+// ---- Streaming Open Library work detail (/works/OL...W.json) parser ---------
+
+struct WorkDetailParseCtx {
+  std::string description;
+  int depth = 0;
+  bool inDescObj = false;
+  bool done = false;
+  std::string currentKey;
+
+  static void onKey(void* v, const char* key, size_t len) {
+    static_cast<WorkDetailParseCtx*>(v)->currentKey.assign(key, len);
+  }
+  static void onObjectStart(void* v) {
+    auto* c = static_cast<WorkDetailParseCtx*>(v);
+    ++c->depth;
+    if (c->depth == 2 && c->currentKey == "description") {
+      c->inDescObj = true;
+    }
+  }
+  static void onObjectEnd(void* v) {
+    auto* c = static_cast<WorkDetailParseCtx*>(v);
+    if (c->depth == 2 && c->inDescObj) c->inDescObj = false;
+    --c->depth;
+  }
+  static void onArrayStart(void* v) { ++static_cast<WorkDetailParseCtx*>(v)->depth; }
+  static void onArrayEnd(void* v) { --static_cast<WorkDetailParseCtx*>(v)->depth; }
+  static void onString(void* v, const char* val, size_t len) {
+    auto* c = static_cast<WorkDetailParseCtx*>(v);
+    if (c->done) return;
+    if ((c->depth == 1 && c->currentKey == "description") || (c->inDescObj && c->depth == 2 && c->currentKey == "value")) {
+      // Collapse whitespace/newlines and cap at 420 chars for crisp e-ink preview.
+      c->description.reserve(std::min<size_t>(len, 424));
+      bool lastSpace = true;
+      for (size_t i = 0; i < len && c->description.size() < 420; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(val[i]);
+        if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+          if (!lastSpace) {
+            c->description.push_back(' ');
+            lastSpace = true;
+          }
+        } else if (ch >= 0x20) {
+          c->description.push_back(static_cast<char>(ch));
+          lastSpace = false;
+        }
+      }
+      while (!c->description.empty() && c->description.back() == ' ') c->description.pop_back();
+      if (len > 420 && !c->description.empty()) c->description += "...";
+      c->done = true;
+    }
+  }
+  static void onNumber(void*, const char*, size_t) {}
   static void onBool(void*, bool) {}
   static void onNull(void*) {}
 };
@@ -429,6 +487,7 @@ void OpenLibraryActivity::onEnter() {
   // Kick off saved Wi-Fi in the background and show the shelves menu immediately
   // (0 ms perceived wait while browsing shelves or typing a search query).
   startSavedWifiAsync();
+  loadRecentSearches();
   showHomeMenu();
 }
 
@@ -470,7 +529,7 @@ void OpenLibraryActivity::showHomeMenu() {
 void OpenLibraryActivity::rebuildHomeRows() {
   rowItems.clear();
   savedRows.clear();
-  rowItems.reserve(1 + std::size(SHELVES));
+  rowItems.reserve(1 + std::size(SHELVES) + recentSearches.size());
 
   fui::ListItem searchItem;
   searchItem.label = tr(STR_SEARCH);
@@ -485,6 +544,42 @@ void OpenLibraryActivity::rebuildHomeRows() {
     item.actionValue = static_cast<int16_t>(i + 1);
     rowItems.push_back(item);
   }
+
+  for (size_t i = 0; i < recentSearches.size(); ++i) {
+    fui::ListItem item;
+    item.label = recentSearches[i].c_str();
+    item.subtitle = "Recent search";
+    item.value = ">";
+    item.actionValue = static_cast<int16_t>(1 + std::size(SHELVES) + i);
+    rowItems.push_back(item);
+  }
+}
+
+void OpenLibraryActivity::rebuildDetailRows() {
+  rowItems.clear();
+  savedRows.clear();
+  rowItems.reserve(3);
+
+  fui::ListItem dlItem;
+  dlItem.label = "Download & Read";
+  dlItem.value = ">";
+  dlItem.actionValue = 0;
+  rowItems.push_back(dlItem);
+
+  if (!selectedBook.author.empty()) {
+    moreByAuthorLabel = "More by " + selectedBook.author;
+    fui::ListItem moreItem;
+    moreItem.label = moreByAuthorLabel.c_str();
+    moreItem.value = ">";
+    moreItem.actionValue = 1;
+    rowItems.push_back(moreItem);
+  }
+
+  fui::ListItem backItem;
+  backItem.label = "Back to list";
+  backItem.value = "<";
+  backItem.actionValue = 2;
+  rowItems.push_back(backItem);
 }
 
 void OpenLibraryActivity::rebuildBookRows() {
@@ -556,6 +651,51 @@ bool OpenLibraryActivity::verifyAndRegisterEpub(const std::string& filename) {
   return true;
 }
 
+void OpenLibraryActivity::loadRecentSearches() {
+  recentSearches.clear();
+  HalFile f;
+  if (!Storage.openFileForRead("OLIB", RECENT_SEARCHES_PATH, f)) return;
+  std::string content;
+  char buf[256];
+  int n;
+  while ((n = f.read(buf, sizeof(buf))) > 0 && content.size() < 1024) {
+    content.append(buf, static_cast<size_t>(n));
+  }
+  f.close();
+
+  size_t pos = 0;
+  while (pos < content.size() && recentSearches.size() < MAX_RECENT_SEARCHES) {
+    size_t nl = content.find('\n', pos);
+    if (nl == std::string::npos) nl = content.size();
+    std::string line = content.substr(pos, nl - pos);
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+    if (!line.empty()) recentSearches.push_back(std::move(line));
+    pos = nl + 1;
+  }
+}
+
+void OpenLibraryActivity::recordRecentSearch(const std::string& query) {
+  std::string clean = sanitizeField(query);
+  while (!clean.empty() && clean.back() == ' ') clean.pop_back();
+  if (clean.empty()) return;
+
+  const std::string lower = toLowerAscii(clean);
+  recentSearches.erase(std::remove_if(recentSearches.begin(), recentSearches.end(),
+                                      [&](const std::string& s) { return toLowerAscii(s) == lower; }),
+                       recentSearches.end());
+  recentSearches.insert(recentSearches.begin(), std::move(clean));
+  if (recentSearches.size() > MAX_RECENT_SEARCHES) recentSearches.resize(MAX_RECENT_SEARCHES);
+
+  ensureCacheDir();
+  HalFile f;
+  if (!Storage.openFileForWrite("OLIB", RECENT_SEARCHES_PATH, f)) return;
+  for (const auto& q : recentSearches) {
+    f.write(reinterpret_cast<const uint8_t*>(q.data()), q.size());
+    f.write(reinterpret_cast<const uint8_t*>("\n"), 1);
+  }
+  f.close();
+}
+
 bool OpenLibraryActivity::loadCachedMirrors() {
   HalFile f;
   if (!Storage.openFileForRead("OLIB", MIRRORS_CACHE_PATH, f)) return false;
@@ -606,8 +746,8 @@ void OpenLibraryActivity::saveBookListTo(const char* path) const {
   HalFile f;
   if (!Storage.openFileForWrite("OLIB", path, f)) return;
   for (const auto& b : books) {
-    std::string line =
-        sanitizeField(b.title) + "\t" + sanitizeField(b.author) + "\t" + sanitizeField(b.year) + "\n";
+    std::string line = sanitizeField(b.title) + "\t" + sanitizeField(b.author) + "\t" + sanitizeField(b.year) + "\t" +
+                       sanitizeField(b.workKey) + "\n";
     f.write(reinterpret_cast<const uint8_t*>(line.data()), line.size());
   }
   f.close();
@@ -635,10 +775,16 @@ bool OpenLibraryActivity::loadBookListFrom(const char* path) {
     if (t1 == std::string::npos) continue;
     const size_t t2 = line.find('\t', t1 + 1);
     if (t2 == std::string::npos) continue;
+    const size_t t3 = line.find('\t', t2 + 1);
     Book b;
     b.title = line.substr(0, t1);
     b.author = line.substr(t1 + 1, t2 - t1 - 1);
-    b.year = line.substr(t2 + 1);
+    if (t3 == std::string::npos) {
+      b.year = line.substr(t2 + 1);
+    } else {
+      b.year = line.substr(t2 + 1, t3 - t2 - 1);
+      b.workKey = line.substr(t3 + 1);
+    }
     b.subtitle = b.author;
     if (!b.year.empty()) {
       if (!b.subtitle.empty()) b.subtitle += " · ";
@@ -655,6 +801,78 @@ bool OpenLibraryActivity::loadBookListFrom(const char* path) {
   lock.unlock();
   requestUpdate();
   return true;
+}
+
+void OpenLibraryActivity::openBookDetail(const int index) {
+  if (index < 0 || index >= static_cast<int>(books.size())) return;
+  Book chosen = books[index];
+  {
+    RenderLock lock;
+    selectedBook = chosen;
+    selectedBookIndex = index;
+    selectedSynopsis.clear();
+    view = View::DETAIL;
+    rebuildDetailRows();
+    state = State::BROWSING;
+  }
+  nav.reset();
+
+  // Fetch synopsis over plain HTTP (~250ms, no TLS) if we have a workKey.
+  if (!chosen.workKey.empty()) {
+    beginLoading();
+    std::string synopsis = fetchWorkSynopsis(chosen.workKey);
+    RenderLock lock;
+    selectedSynopsis = std::move(synopsis);
+    rebuildDetailRows();
+    state = State::BROWSING;
+  }
+  requestUpdate();
+}
+
+void OpenLibraryActivity::returnToBookList() {
+  const int restoreIdx = selectedBookIndex;
+  {
+    RenderLock lock;
+    view = View::BOOKS;
+    selectedSynopsis.clear();
+    rebuildBookRows();
+    state = State::BROWSING;
+  }
+  nav.reset();
+  if (restoreIdx >= 0 && restoreIdx < static_cast<int>(books.size())) {
+    nav.selected = restoreIdx;
+  }
+  requestUpdate();
+}
+
+std::string OpenLibraryActivity::fetchWorkSynopsis(const std::string& workKey) {
+  if (workKey.empty() || workKey[0] != '/') return {};
+  if (!wifiConnected() && !waitForSavedWifi(4000)) return {};
+
+  std::string url = "http://openlibrary.org" + workKey + ".json";
+  WorkDetailParseCtx ctx;
+  JsonCallbacks cb{&ctx,
+                   WorkDetailParseCtx::onKey,
+                   WorkDetailParseCtx::onString,
+                   WorkDetailParseCtx::onNumber,
+                   WorkDetailParseCtx::onBool,
+                   WorkDetailParseCtx::onNull,
+                   WorkDetailParseCtx::onObjectStart,
+                   WorkDetailParseCtx::onObjectEnd,
+                   WorkDetailParseCtx::onArrayStart,
+                   WorkDetailParseCtx::onArrayEnd};
+  StreamingJsonParser parser(cb);
+
+  HttpDownloader::FetchOptions opts;
+  opts.accept = "application/json";
+  HttpDownloader::fetchUrl(
+      url,
+      [&parser, &ctx](const uint8_t* data, const size_t len) {
+        parser.feed(reinterpret_cast<const char*>(data), len);
+        return !parser.hasError() && !ctx.done;
+      },
+      opts);
+  return ctx.description;
 }
 
 void OpenLibraryActivity::activateIndex(const int index) {
@@ -682,6 +900,25 @@ void OpenLibraryActivity::activateIndex(const int index) {
         if (loadBookListFrom(cacheFile.c_str())) return;
       }
       fetchOpenLibraryList(SHELVES[shelfIdx].title, SHELVES[shelfIdx].url);
+      return;
+    }
+    const size_t recentIdx = shelfIdx - std::size(SHELVES);
+    if (recentIdx < recentSearches.size()) {
+      performSearch(recentSearches[recentIdx]);
+    }
+    return;
+  }
+
+  if (view == View::DETAIL) {
+    const int16_t action = rowItems[index].actionValue;
+    if (action == 0) {
+      Book chosen = selectedBook;
+      saveBookListTo(LAST_LIST_CACHE_PATH);
+      downloadBook(std::move(chosen));
+    } else if (action == 1 && !selectedBook.author.empty()) {
+      performSearch(selectedBook.author);
+    } else {
+      returnToBookList();
     }
     return;
   }
@@ -696,9 +933,7 @@ void OpenLibraryActivity::activateIndex(const int index) {
     return;
   }
 
-  Book chosen = books[index];
-  saveBookListTo(LAST_LIST_CACHE_PATH);
-  downloadBook(std::move(chosen));
+  openBookDetail(index);
 }
 
 void OpenLibraryActivity::performSearch(const std::string& query) {
@@ -707,20 +942,27 @@ void OpenLibraryActivity::performSearch(const std::string& query) {
     return;
   }
   searchQuery = query;
+  recordRecentSearch(query);
   currentShelfIndex = -1;
   // Plain HTTP (~300ms, zero TLS handshake) + minimal fields (~1.3 KB total).
   std::string url = "http://openlibrary.org/search.json?q=" + urlEncode(query) +
-                    "&limit=15&fields=title,author_name,first_publish_year";
+                    "&limit=15&fields=title,author_name,first_publish_year,key";
   fetchOpenLibraryList("\"" + query + "\"", url);
 }
 
 void OpenLibraryActivity::onBackButton() {
   if (state == State::ERROR) {
-    if (view == View::BOOKS) {
+    if (view == View::DETAIL) {
+      returnToBookList();
+    } else if (view == View::BOOKS) {
       showHomeMenu();
     } else {
       onGoHome();
     }
+    return;
+  }
+  if (view == View::DETAIL) {
+    returnToBookList();
     return;
   }
   if (view == View::BOOKS) {
@@ -731,6 +973,7 @@ void OpenLibraryActivity::onBackButton() {
 }
 
 void OpenLibraryActivity::downloadFinished(bool) {
+  if (view == View::DETAIL) view = View::BOOKS;
   // Restore the book list instantly from SD cache instead of re-fetching Open Library!
   if (view == View::BOOKS && loadBookListFrom(LAST_LIST_CACHE_PATH)) return;
   if (view == View::BOOKS && !currentUrl.empty()) {
@@ -747,6 +990,44 @@ void OpenLibraryActivity::buildScreen(UiScreen& screen) {
     return;
   }
   if (buildStatusScreen(screen, /*boldError=*/false, /*showDownloadTotal=*/true)) return;
+
+  if (view == View::DETAIL) {
+    const auto& theme = screen.theme();
+    const int16_t pad = static_cast<int16_t>(UITheme::getInstance().getMetrics().contentSidePadding);
+    const int16_t contentW = static_cast<int16_t>(screen.body().width - 2 * pad);
+    const int16_t lh = screen.target().lineHeight(theme.bodyText.font);
+
+    fui::TextStyle titleStyle = theme.bodyText;
+    titleStyle.bold = true;
+    titleStyle.maxLines = 3;
+    const int16_t titleH = std::max(lh, fui::measureWrappedText(screen.target(), selectedBook.title.c_str(), titleStyle, contentW).height);
+    screen.target().text(screen.takeTop(titleH, 6).inset(fui::Insets{0, pad, 0, pad}), selectedBook.title.c_str(), titleStyle);
+
+    if (!selectedBook.subtitle.empty()) {
+      fui::TextStyle subStyle = theme.bodyText;
+      subStyle.maxLines = 2;
+      const int16_t subH = std::max(lh, fui::measureWrappedText(screen.target(), selectedBook.subtitle.c_str(), subStyle, contentW).height);
+      screen.target().text(screen.takeTop(subH, 10).inset(fui::Insets{0, pad, 0, pad}), selectedBook.subtitle.c_str(), subStyle);
+    }
+
+    const char* synopsisText = selectedSynopsis.empty() ? "No synopsis available on Open Library." : selectedSynopsis.c_str();
+    fui::TextStyle synStyle = theme.bodyText;
+    synStyle.maxLines = 8;
+    const int16_t synH = std::max(lh, fui::measureWrappedText(screen.target(), synopsisText, synStyle, contentW).height);
+    const int16_t actionsNeeded = static_cast<int16_t>(rowItems.size() * theme.rowHeight + 16);
+    const int16_t maxSynH = std::max<int16_t>(lh * 2, static_cast<int16_t>(screen.body().height - actionsNeeded));
+    screen.target().text(screen.takeTop(std::min(synH, maxSynH), 12).inset(fui::Insets{0, pad, 0, pad}), synopsisText, synStyle);
+
+    fui::ListProps props;
+    props.items = rowItems.data();
+    props.count = static_cast<uint16_t>(rowItems.size());
+    props.action = ACTION_ROW;
+    props.inputMask = fui::InputTouch;
+    props.valueInset = 8;
+    syncListViewport(screen, props);
+    screen.list(props);
+    return;
+  }
 
   if (rowItems.empty()) {
     screen.centeredText(tr(STR_NO_ENTRIES), screen.theme().bodyText);
@@ -768,10 +1049,12 @@ void OpenLibraryActivity::drawFooter() {
   switch (state) {
     case State::BROWSING: {
       const char* confirmLabel = tr(STR_OPEN);
-      if (view == View::BOOKS && nav.selected >= 0 && nav.selected < static_cast<int>(books.size())) {
-        confirmLabel = isSavedRow(nav.selected) ? tr(STR_OPEN) : tr(STR_DOWNLOAD);
+      if (view == View::DETAIL) {
+        confirmLabel = tr(STR_SELECT);
+      } else if (view == View::BOOKS && nav.selected >= 0 && nav.selected < static_cast<int>(books.size())) {
+        confirmLabel = isSavedRow(nav.selected) ? tr(STR_OPEN) : tr(STR_SELECT);
       }
-      const char* upLabel = (nav.selected == 0) ? tr(STR_SEARCH) : tr(STR_DIR_UP);
+      const char* upLabel = (view != View::DETAIL && nav.selected == 0) ? tr(STR_SEARCH) : tr(STR_DIR_UP);
       labels = mappedInput.mapLabels(tr(STR_BACK), confirmLabel, upLabel, tr(STR_DIR_DOWN));
       break;
     }
@@ -1078,6 +1361,14 @@ void OpenLibraryActivity::downloadBook(Book book) {
   }
 
   const auto result = downloadFile(downloadUrl, filename);
-  if (result == HttpDownloader::OK && !verifyAndRegisterEpub(filename)) return;
+  if (result == HttpDownloader::OK) {
+    if (!verifyAndRegisterEpub(filename)) return;
+    // Jump straight into reading the freshly downloaded book!
+    APP_STATE.openEpubPath = filename;
+    APP_STATE.saveToFile();
+    silentRestartToReader();
+    activityManager.goToReader(filename);
+    return;
+  }
   finishDownload(result);
 }

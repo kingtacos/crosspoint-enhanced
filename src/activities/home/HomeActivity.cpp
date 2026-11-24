@@ -599,7 +599,16 @@ void HomeActivity::render(RenderLock&&) {
                                             tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 
-  renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+  const int menuBaseIndex = metrics.homeContinueReadingInMenu ? 0 : static_cast<int>(recentBooks.size());
+  const bool menuOnlyMove = firstRenderDone && recentsLoaded && lastRenderedSelector >= menuBaseIndex &&
+                            selectorIndex >= menuBaseIndex && lastRenderedSelector != selectorIndex;
+  if (menuOnlyMove) {
+    // Hardware partial-window refresh of the menu band only so the top book cover never flickers.
+    renderer.displayWindow(0, menuY, pageWidth, std::max(0, pageHeight - menuY));
+  } else {
+    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+  }
+  lastRenderedSelector = selectorIndex;
 
   if (!firstRenderDone) {
     firstRenderDone = true;

@@ -19,6 +19,9 @@
 #include "SdCardFontSystem.h"
 #include "XtcReaderActivity.h"
 #include "util/PluginEvents.h"
+#ifdef FREEINK_SSD1677_CONFIG
+#include <driver/Ssd1677Driver.h>
+#endif
 
 ReaderActivity::ReaderActivity(const char* name, GfxRenderer& renderer, MappedInputManager& mappedInput,
                                std::string bookPath, const bool allowFastInitialRefresh)
@@ -264,6 +267,12 @@ void ReaderActivity::render(RenderLock&&) {
     return;
   }
 
+#ifdef FREEINK_SSD1677_CONFIG
+  struct ScopedReaderMode {
+    ScopedReaderMode() { freeink::setX4ReaderMode(true); }
+    ~ScopedReaderMode() { freeink::setX4ReaderMode(false); }
+  } readerModeGuard;
+#endif
   renderBook();
   readerSession.onRenderComplete(millis(), trustedtime::trustedNow(), getProgressBasisPoints());
 }

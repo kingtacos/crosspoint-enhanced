@@ -18,6 +18,7 @@ class OpenLibraryActivity final : public CatalogActivity {
     std::string title;
     std::string author;
     std::string year;
+    std::string workKey;
     std::string subtitle;
   };
 
@@ -28,9 +29,10 @@ class OpenLibraryActivity final : public CatalogActivity {
   void onExit() override;
 
  private:
-  enum class View { HOME, BOOKS };
+  enum class View { HOME, BOOKS, DETAIL };
 
   static constexpr size_t MAX_BOOKS = 15;
+  static constexpr size_t MAX_RECENT_SEARCHES = 6;
 
   View view = View::HOME;
   std::string currentTitle;
@@ -39,8 +41,13 @@ class OpenLibraryActivity final : public CatalogActivity {
   std::string prepareLine;
   std::vector<Book> books;
   std::vector<uint8_t> savedRows;
+  std::vector<std::string> recentSearches;
   std::vector<freeink::ui::ListItem> rowItems;
   std::vector<std::string> libgenMirrors;
+  Book selectedBook;
+  std::string selectedSynopsis;
+  std::string moreByAuthorLabel;
+  int selectedBookIndex = -1;
   bool mirrorsFromCache = false;
   uint8_t shelfFetchedMask = 0;
   int currentShelfIndex = -1;
@@ -60,8 +67,11 @@ class OpenLibraryActivity final : public CatalogActivity {
 
   // --- Navigation & UI helpers -----------------------------------------------
   void showHomeMenu();
+  void openBookDetail(int index);
+  void returnToBookList();
   void rebuildHomeRows();
   void rebuildBookRows();
+  void rebuildDetailRows();
   void releaseBooks();
   bool isSavedRow(int index) const {
     return index >= 0 && index < static_cast<int>(savedRows.size()) && savedRows[index] != 0;
@@ -71,6 +81,8 @@ class OpenLibraryActivity final : public CatalogActivity {
   bool verifyAndRegisterEpub(const std::string& filename);
 
   // --- SD cache helpers ------------------------------------------------------
+  void loadRecentSearches();
+  void recordRecentSearch(const std::string& query);
   bool loadCachedMirrors();
   void saveCachedMirrors() const;
   void saveBookListTo(const char* path) const;
@@ -79,6 +91,7 @@ class OpenLibraryActivity final : public CatalogActivity {
 
   // --- Network: Open Library + open-slum.org + LibGen ------------------------
   void fetchOpenLibraryList(const std::string& title, const std::string& url);
+  std::string fetchWorkSynopsis(const std::string& workKey);
   void ensureLibgenMirrors(bool forceRefresh = false);
   void downloadBook(Book book);
   std::string findLibgenMd5ForBook(const Book& book, std::string& matchedMirror);
