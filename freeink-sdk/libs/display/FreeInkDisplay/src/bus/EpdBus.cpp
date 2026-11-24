@@ -2,6 +2,9 @@
 
 #include <BoardConfig.h>
 #include <driver/gpio.h>
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+#include <soc/gpio_struct.h>
+#endif
 #if defined(ARDUINO) && defined(CONFIG_PM_ENABLE) && CONFIG_PM_ENABLE
 #include <esp_pm.h>
 #endif
@@ -63,6 +66,25 @@ void boardEpdReset(bool high) {
 
 namespace freeink {
 
+namespace {
+// Single-store APB GPIO toggle on ESP32-C3 (all 22 GPIOs fit in out_w1ts/out_w1tc),
+// avoiding Arduino digitalWrite() overhead on every EPD CS/DC transition.
+__attribute__((always_inline)) inline void fastGpioWrite(const int8_t pin, const bool high) {
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+  if (pin >= 0 && pin < 32) {
+    const uint32_t mask = 1u << static_cast<uint32_t>(pin);
+    if (high) {
+      GPIO.out_w1ts.val = mask;
+    } else {
+      GPIO.out_w1tc.val = mask;
+    }
+    return;
+  }
+#endif
+  digitalWrite(pin, high ? HIGH : LOW);
+}
+}  // namespace
+
 // ── ISR-driven waveform-completion notification ──────────────────────────────
 // A single binary semaphore, shared between the BUSY-pin GPIO ISR and
 // waitRefreshComplete(). The ISR is attached only for the duration of one
@@ -108,7 +130,7 @@ void EpdBus::Transaction::end() {
   if (!_active || _bus == nullptr) {
     return;
   }
-  digitalWrite(_bus->_pins.cs, HIGH);
+  fastGpioWrite(_bus->_pins.cs, true);
   SPI.endTransaction();
   _pmLock.release();
   _active = false;
@@ -117,18 +139,18 @@ void EpdBus::Transaction::end() {
 uint8_t EpdBus::Transaction::transfer(uint8_t d) { return SPI.transfer(d); }
 
 void EpdBus::Transaction::cmd(uint8_t c) {
-  digitalWrite(_bus->_pins.dc, LOW);
+  fastGpioWrite(_bus->_pins.dc, false);
   SPI.transfer(c);
-  digitalWrite(_bus->_pins.dc, HIGH);
+  fastGpioWrite(_bus->_pins.dc, true);
 }
 
 void EpdBus::Transaction::data(uint8_t d) {
-  digitalWrite(_bus->_pins.dc, HIGH);
+  fastGpioWrite(_bus->_pins.dc, true);
   SPI.transfer(d);
 }
 
 void EpdBus::Transaction::writeBytes(const uint8_t* d, uint16_t len) {
-  digitalWrite(_bus->_pins.dc, HIGH);
+  fastGpioWrite(_bus->_pins.dc, true);
   SPI.writeBytes(d, len);
 }
 
@@ -233,41 +255,41 @@ EpdBus::Transaction EpdBus::transaction() { return Transaction(*this); }
 
 EpdBus::Transaction EpdBus::beginTxn() {
   if (_coCs >= 0) {
-    digitalWrite(_coCs, HIGH);
+    fastGpioWrite(_coCs, true);
   }
   auto txn = transaction();
-  digitalWrite(_pins.cs, LOW);
+  fastGpioWrite(_pins.cs, false);
   return txn;
 }
 
 void EpdBus::cmd(uint8_t c) {
   auto txn = transaction();
-  digitalWrite(_pins.dc, LOW);
-  digitalWrite(_pins.cs, LOW);
+  fastGpioWrite(_pins.dc, false);
+  fastGpioWrite(_pins.cs, false);
   txn.transfer(c);
 }
 
 void EpdBus::data(uint8_t d) {
   auto txn = transaction();
-  digitalWrite(_pins.dc, HIGH);
-  digitalWrite(_pins.cs, LOW);
+  fastGpioWrite(_pins.dc, true);
+  fastGpioWrite(_pins.cs, false);
   txn.transfer(d);
 }
 
 void EpdBus::data(const uint8_t* d, uint16_t len) {
   auto txn = transaction();
-  digitalWrite(_pins.dc, HIGH);
-  digitalWrite(_pins.cs, LOW);
+  fastGpioWrite(_pins.dc, true);
+  fastGpioWrite(_pins.cs, false);
   SPI.writeBytes(d, len);
 }
 
 void EpdBus::cmdData(uint8_t c, const uint8_t* d, uint16_t len) {
   auto txn = transaction();
-  digitalWrite(_pins.cs, LOW);
-  digitalWrite(_pins.dc, LOW);
+  fastGpioWrite(_pins.cs, false);
+  fastGpioWrite(_pins.dc, false);
   txn.transfer(c);
   if (len > 0 && d != nullptr) {
-    digitalWrite(_pins.dc, HIGH);
+    fastGpioWrite(_pins.dc, true);
     SPI.writeBytes(d, len);
   }
 }
@@ -487,7 +509,7 @@ void EpdBus::sendPlaneFlippedInverted(uint8_t ramCmd, const uint8_t* plane, uint
   // Streams ~plane[i] row-reversed without a host-side copy of the inverted
   // frame (the C3 boards have no RAM to spare for one). Same single CS-low
   // burst contract as sendPlaneFlipped().
-  uint8_t chunk[512];
+  alignas(32) uint8_t chunk[512];
   cmd(ramCmd);
   auto txn = beginTxn();
   for (int y = static_cast<int>(height) - 1; y >= 0; y--) {
@@ -507,7 +529,7 @@ void EpdBus::sendPlaneFlippedInverted(uint8_t ramCmd, const uint8_t* plane, uint
 void EpdBus::fillPlane(uint8_t ramCmd, uint8_t fillByte, uint16_t height, uint16_t widthBytes) {
   // Reusable constant-fill chunk; wide rows are written in multiple bursts so a
   // widthBytes larger than the chunk is streamed in full (no silent truncation).
-  uint8_t chunk[512];
+  alignas(32) uint8_t chunk[512];
   memset(chunk, fillByte, sizeof(chunk));
   cmd(ramCmd);
   auto txn = beginTxn();

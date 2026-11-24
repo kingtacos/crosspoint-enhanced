@@ -33,6 +33,12 @@
  */
 
 #include <assert.h>
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+#include <esp_attr.h>
+#define UZLIB_HOT_ATTR IRAM_ATTR
+#else
+#define UZLIB_HOT_ATTR
+#endif
 #include <string.h>
 #include "tinf.h"
 
@@ -275,7 +281,7 @@ static unsigned int tinf_read_bits(TINF_DATA *d, int num, int base)
 }
 
 /* given a data stream and a tree, decode a symbol */
-static int tinf_decode_symbol(TINF_DATA *d, TINF_TREE *t)
+static UZLIB_HOT_ATTR int tinf_decode_symbol(TINF_DATA *d, TINF_TREE *t)
 {
    int sum = 0, cur = 0, len = 0;
 

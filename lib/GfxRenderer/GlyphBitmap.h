@@ -2,6 +2,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+#include <esp_attr.h>
+#define GLYPH_BITMAP_HOT_ATTR IRAM_ATTR __attribute__((noinline))
+#else
+#define GLYPH_BITMAP_HOT_ATTR
+#endif
 
 // Glyph rasterizer that resolves orientation, clipping and framebuffer
 // addressing once per glyph instead of once per pixel. It has no dependency
@@ -91,8 +97,8 @@ __attribute__((always_inline)) inline void paint(uint8_t* buffer, int destinatio
 //   both grays, LSB paints dark gray only. 1bpp glyphs paint ink with state on
 //   every plane.
 // Clipping happens before pixel decoding, so fully hidden glyphs cost nothing.
-inline void draw(const uint8_t* bitmap, int width, int height, bool twoBit, Plane plane, bool state,
-                 const Target& target, Clip clip) {
+GLYPH_BITMAP_HOT_ATTR inline void draw(const uint8_t* bitmap, int width, int height, bool twoBit, Plane plane,
+                                       bool state, const Target& target, Clip clip) {
   // Bit n of levels set means source value n is painted.
   uint8_t levels = 0x02;
   bool clearBits = state;

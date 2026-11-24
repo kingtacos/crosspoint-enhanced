@@ -1,6 +1,12 @@
 #include "Utf8.h"
 
 #include <cstring>
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+#include <esp_attr.h>
+#define UTF8_HOT_ATTR IRAM_ATTR
+#else
+#define UTF8_HOT_ATTR
+#endif
 
 #include "Utf8ComposeTable.h"
 
@@ -133,24 +139,23 @@ int utf8CodepointLen(const unsigned char c) {
   return 1;                        // fallback for invalid
 }
 
-uint32_t utf8NextCodepoint(const unsigned char** string) {
-  if (**string == 0) {
-    return 0;
+UTF8_HOT_ATTR uint32_t utf8NextCodepoint(const unsigned char** string) {
+  const unsigned char lead = **string;
+  if (lead < 0x80) {
+    if (lead == 0) {
+      return 0;
+    }
+    (*string)++;
+    return lead;
   }
 
-  const unsigned char lead = **string;
   const int bytes = utf8CodepointLen(lead);
   const uint8_t* chr = *string;
 
   // Invalid lead byte (stray continuation byte 0x80-0xBF, or 0xFE/0xFF)
-  if (bytes == 1 && lead >= 0x80) {
-    (*string)++;
-    return REPLACEMENT_GLYPH;
-  }
-
   if (bytes == 1) {
     (*string)++;
-    return chr[0];
+    return REPLACEMENT_GLYPH;
   }
 
   // Validate continuation bytes before consuming them
