@@ -27,12 +27,15 @@ SettingsListActivity::SettingsListActivity(GfxRenderer& renderer, MappedInputMan
 
 void SettingsListActivity::onEnter() {
   UiListActivity::onEnter();
+  initialUiTheme = SETTINGS.uiTheme;
   rebuildRows();
 }
 
 void SettingsListActivity::onExit() {
   UiListActivity::onExit();
-  UITheme::getInstance().reload();  // Re-apply theme in case it was changed
+  if (SETTINGS.uiTheme != initialUiTheme) {
+    UITheme::getInstance().reload();  // Re-apply theme only if it actually changed
+  }
 }
 
 void SettingsListActivity::loop() {

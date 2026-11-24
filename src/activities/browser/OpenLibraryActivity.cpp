@@ -607,17 +607,23 @@ void OpenLibraryActivity::rebuildDetailRows() {
   rowItems.push_back(backItem);
 }
 
-void OpenLibraryActivity::rebuildBookRows() {
+void OpenLibraryActivity::rebuildBookRows(const bool checkStorage) {
   rowItems.clear();
   rowItems.reserve(books.size() + (hasOnlineSearchRow ? 1 : 0));
-  savedRows.assign(books.size(), 0);
+  if (checkStorage || savedRows.size() != books.size()) {
+    savedRows.assign(books.size(), 0);
+  }
   for (size_t i = 0; i < books.size(); ++i) {
     const auto& b = books[i];
     fui::ListItem item;
     item.label = b.title.c_str();
     if (!b.subtitle.empty()) item.subtitle = b.subtitle.c_str();
-    if (Storage.exists(bookPath(b).c_str())) {
-      savedRows[i] = 1;
+    if (checkStorage) {
+      if (Storage.exists(bookPath(b).c_str())) {
+        savedRows[i] = 1;
+      }
+    }
+    if (savedRows[i]) {
       item.value = tr(STR_OPDS_SAVED);
     } else if (!b.libgenMd5.empty()) {
       item.value = "Fast";
@@ -867,8 +873,9 @@ void OpenLibraryActivity::openBookDetail(const int index) {
   nav.reset();
 
   // Fetch synopsis over plain HTTP (~250ms, no TLS) if we have a workKey.
+  // Skip blocking beginLoading() full-screen refresh so we don't pay an extra
+  // e-ink refresh just to flash a spinner for ~250 ms.
   if (!chosen.workKey.empty()) {
-    beginLoading();
     std::string synopsis = fetchWorkSynopsis(chosen.workKey);
     RenderLock lock;
     selectedSynopsis = std::move(synopsis);
@@ -884,7 +891,7 @@ void OpenLibraryActivity::returnToBookList() {
     RenderLock lock;
     view = View::BOOKS;
     selectedSynopsis.clear();
-    rebuildBookRows();
+    rebuildBookRows(/*checkStorage=*/false);
     state = State::BROWSING;
   }
   nav.reset();

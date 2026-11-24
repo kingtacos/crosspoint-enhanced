@@ -2660,7 +2660,7 @@ bool GfxRenderer::storeBwBuffer() {
  * It should be called to restore the BW buffer state after grayscale rendering is complete.
  * Uses chunked restoration to match chunked storage.
  */
-void GfxRenderer::restoreBwBuffer(const bool resyncPanelBaseline) {
+void GfxRenderer::restoreBwBuffer(const bool resyncPanelBaseline, const bool keepStored) {
   // Check if all chunks are allocated
   bool missingChunks = false;
   for (const auto& bwBufferChunk : bwBufferChunks) {
@@ -2685,8 +2685,10 @@ void GfxRenderer::restoreBwBuffer(const bool resyncPanelBaseline) {
     display.cleanupGrayscaleBuffers(frameBuffer);
   }
 
-  freeBwBufferChunks();
-  LOG_DBG("GFX", "Restored and freed BW buffer chunks");
+  if (!keepStored) {
+    freeBwBufferChunks();
+    LOG_DBG("GFX", "Restored and freed BW buffer chunks");
+  }
 }
 
 /**

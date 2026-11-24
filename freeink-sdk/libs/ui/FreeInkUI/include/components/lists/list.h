@@ -476,17 +476,24 @@ inline ListRowLayout measureListRow(const DrawTarget &target, AssetResolver *ass
   if (item.toggle || item.value)
     result.labelWidth = static_cast<int16_t>(result.labelWidth - result.valueWidth -
                                             props.valueInset - props.textGap);
+  int16_t measuredLabelW = -1;
   if (props.balanceWrappedLabelWithValue && labelStyle.maxLines > 1 &&
-      (item.toggle || item.value) && item.label &&
-      target.measureText(labelStyle.font, item.label, labelStyle).width > result.labelWidth) {
-    const int16_t cap = static_cast<int16_t>(contentWidth * 3 / 5);
-    if (result.labelWidth > cap) result.labelWidth = cap;
+      (item.toggle || item.value) && item.label) {
+    measuredLabelW = target.measureText(labelStyle.font, item.label, labelStyle).width;
+    if (measuredLabelW > result.labelWidth) {
+      const int16_t cap = static_cast<int16_t>(contentWidth * 3 / 5);
+      if (result.labelWidth > cap) result.labelWidth = cap;
+    }
   }
   if (result.labelWidth < 0) result.labelWidth = 0;
   if (item.label && labelStyle.maxLines > 1 && labelLh > 0 && result.labelWidth > 0) {
-    const int16_t lines = static_cast<int16_t>(measureWrappedText(
-        target, item.label, labelStyle, result.labelWidth).height / labelLh);
-    if (lines > 1) result.labelLines = static_cast<uint8_t>(lines);
+    const bool fitsSingleLine =
+        measuredLabelW >= 0 && measuredLabelW <= result.labelWidth && strchr(item.label, '\n') == nullptr;
+    if (!fitsSingleLine) {
+      const int16_t lines = static_cast<int16_t>(measureWrappedText(
+          target, item.label, labelStyle, result.labelWidth).height / labelLh);
+      if (lines > 1) result.labelLines = static_cast<uint8_t>(lines);
+    }
   }
   const int16_t subLh = item.subtitle ? target.lineHeight(props.subtitleText.font) : 0;
   if (item.subtitle) {

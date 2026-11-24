@@ -122,8 +122,17 @@ void tabBar(Frame<MaxInteractions>& frame, Rect rect, const TabBarProps& props) 
         metrics.labelWidth > 0 && metrics.indicatorWidth > 0 && props.indicatorGap > 0 ? props.indicatorGap : 0;
     return metrics;
   };
-  const auto contentSlotWidth = [&](const TabItem& tab) {
-    const TabContentMetrics metrics = measureContent(tab);
+  constexpr uint8_t MAX_CACHED_TABS = 16;
+  TabContentMetrics cachedMetrics[MAX_CACHED_TABS];
+  const uint8_t cachedCount = props.count < MAX_CACHED_TABS ? props.count : MAX_CACHED_TABS;
+  for (uint8_t i = 0; i < cachedCount; ++i) {
+    cachedMetrics[i] = measureContent(props.tabs[i]);
+  }
+  const auto getMetrics = [&](const uint8_t idx) -> TabContentMetrics {
+    return idx < cachedCount ? cachedMetrics[idx] : measureContent(props.tabs[idx]);
+  };
+  const auto contentSlotWidth = [&](const uint8_t idx) {
+    const TabContentMetrics metrics = getMetrics(idx);
     const int16_t minPillWidth =
         static_cast<int16_t>(slotH > props.tabInset.top + props.tabInset.bottom
                                  ? slotH - props.tabInset.top - props.tabInset.bottom
@@ -135,7 +144,7 @@ void tabBar(Frame<MaxInteractions>& frame, Rect rect, const TabBarProps& props) 
   int32_t naturalWidth = leadingInset + static_cast<int32_t>(gap) * (props.count - 1);
   if (contentWidthLayout) {
     for (uint8_t i = 0; i < props.count; ++i) {
-      naturalWidth += contentSlotWidth(props.tabs[i]);
+      naturalWidth += contentSlotWidth(i);
     }
     // A content-width bar must stay inside its parent. Equal-width slots are
     // the safe fallback for long labels or narrow screens.
@@ -146,7 +155,7 @@ void tabBar(Frame<MaxInteractions>& frame, Rect rect, const TabBarProps& props) 
   if (distribute) {
     if (distributedWidth <= 0) {
       for (uint8_t i = 0; i < props.count; ++i) {
-        const int16_t width = contentSlotWidth(props.tabs[i]);
+        const int16_t width = contentSlotWidth(i);
         if (width > distributedWidth) distributedWidth = width;
       }
     }
@@ -159,7 +168,8 @@ void tabBar(Frame<MaxInteractions>& frame, Rect rect, const TabBarProps& props) 
   int16_t nextSlotX = static_cast<int16_t>(rect.x + (contentWidthLayout ? leadingInset : 0));
   for (uint8_t i = 0; i < props.count; ++i) {
     const TabItem& tab = props.tabs[i];
-    const int16_t slotW = distribute ? distributedWidth : (contentWidthLayout ? contentSlotWidth(tab) : equalSlotW);
+    const TabContentMetrics metrics = getMetrics(i);
+    const int16_t slotW = distribute ? distributedWidth : (contentWidthLayout ? contentSlotWidth(i) : equalSlotW);
     const int16_t slotX = distribute
         ? static_cast<int16_t>(rect.x + (props.count > 1
             ? static_cast<int32_t>(i) * (rect.width - slotW) / (props.count - 1) : (rect.width - slotW) / 2))
@@ -171,7 +181,6 @@ void tabBar(Frame<MaxInteractions>& frame, Rect rect, const TabBarProps& props) 
               static_cast<int16_t>(!distribute && !contentWidthLayout && i == props.count - 1 ? rect.right() - slotX : slotW), slotH};
     Rect pill = slot.inset(props.tabInset);
     if (props.contentInset.left > 0 || props.contentInset.right > 0) {
-      const TabContentMetrics metrics = measureContent(tab);
       const int16_t minW = pill.height;
       int16_t wantedW = static_cast<int16_t>(metrics.width() + props.contentInset.left + props.contentInset.right);
       if (wantedW < minW) wantedW = minW;
@@ -207,7 +216,6 @@ void tabBar(Frame<MaxInteractions>& frame, Rect rect, const TabBarProps& props) 
     }
     Rect content = pill.inset(props.contentInset);
     if (content.empty()) content = pill;
-    const TabContentMetrics metrics = measureContent(tab);
     const bool hasIcon = metrics.iconWidth > 0;
     const bool hasLabel = tab.label != nullptr && tab.label[0] != '\0';
     if (hasIcon) {

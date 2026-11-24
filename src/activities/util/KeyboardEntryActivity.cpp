@@ -824,15 +824,14 @@ void KeyboardEntryActivity::loop() {
       downLongHandled = true;
       requestUpdate();
     } else {
-      downLongHandled = false;
+      // Down has no long-press action outside cursorMode: fire immediately on press.
+      moveSelectionRow(1);
+      downLongHandled = true;
+      requestUpdate();
     }
   }
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Down)) {
-    if (downHeld && !downLongHandled && !cursorMode) {
-      moveSelectionRow(1);
-      requestUpdate();
-    }
     downHeld = false;
     downLongHandled = false;
   }
@@ -1288,13 +1287,47 @@ void KeyboardEntryActivity::render(RenderLock&&) {
 
   GUI.drawSideButtonHints(renderer, ">", "<");
 
+  fui::Rect curSelKeyRect{};
+  if (!cursorMode && !mappedInput.hasTouch()) {
+    if (const auto* k = selectedKey()) {
+      const size_t n = interactions.publishedCount();
+      const auto* data = interactions.publishedData();
+      for (size_t i = 0; i < n; ++i) {
+        if (data[i].action == ACTION_KEY && data[i].value == k->value) {
+          curSelKeyRect = data[i].rect;
+          break;
+        }
+      }
+    }
+  }
+
   const size_t textHash = std::hash<std::string>{}(text);
-  const bool kbOnlyMove = firstRenderDone && !hintVisible && !cursorMode && !lastRenderedCursorMode &&
+  const bool sameLayer = shifted == lastRenderedShifted && symbols == lastRenderedSymbols &&
+                         urlPanel == lastRenderedUrlPanel && layoutId == lastRenderedLayoutId;
+  const bool sameKeyRect = curSelKeyRect.x == lastSelectedKeyRect.x && curSelKeyRect.y == lastSelectedKeyRect.y &&
+                           curSelKeyRect.width == lastSelectedKeyRect.width &&
+                           curSelKeyRect.height == lastSelectedKeyRect.height;
+  const bool kbOnlyMove = firstRenderDone && !hintVisible && !cursorMode && !lastRenderedCursorMode && sameLayer &&
                           textHash == lastRenderedTextHash && cursorPos == lastRenderedCursorPos;
+  const bool textOnlyChange = firstRenderDone && !hintVisible && sameLayer && cursorMode == lastRenderedCursorMode &&
+                              text.empty() == lastRenderedTextEmpty && sameKeyRect &&
+                              (textHash != lastRenderedTextHash || cursorPos != lastRenderedCursorPos);
   if (kbOnlyMove) {
-    // Hardware partial-window refresh of ONLY the keyboard band when moving the cursor.
-    renderer.displayWindow(0, kbRect.y, renderer.getScreenWidth(),
-                           std::max(0, renderer.getScreenHeight() - kbRect.y));
+    if (!lastSelectedKeyRect.empty() && !curSelKeyRect.empty()) {
+      const int ux = std::max(0, std::min<int>(lastSelectedKeyRect.x, curSelKeyRect.x) - 4);
+      const int uy = std::max(0, std::min<int>(lastSelectedKeyRect.y, curSelKeyRect.y) - 4);
+      const int ur =
+          std::min(renderer.getScreenWidth(), std::max<int>(lastSelectedKeyRect.right(), curSelKeyRect.right()) + 4);
+      const int ub =
+          std::min(renderer.getScreenHeight(), std::max<int>(lastSelectedKeyRect.bottom(), curSelKeyRect.bottom()) + 4);
+      renderer.displayWindow(ux, uy, std::max(0, ur - ux), std::max(0, ub - uy));
+    } else {
+      renderer.displayWindow(0, kbRect.y, renderer.getScreenWidth(),
+                             std::max(0, renderer.getScreenHeight() - kbRect.y));
+    }
+  } else if (textOnlyChange) {
+    const int inputWinH = std::min(renderer.getScreenHeight(), underlineBottom + 4);
+    renderer.displayWindow(0, 0, renderer.getScreenWidth(), std::max(0, inputWinH));
   } else {
     renderer.displayBuffer();
   }
@@ -1302,6 +1335,12 @@ void KeyboardEntryActivity::render(RenderLock&&) {
   lastRenderedTextHash = textHash;
   lastRenderedCursorPos = cursorPos;
   lastRenderedCursorMode = cursorMode;
+  lastRenderedTextEmpty = text.empty();
+  lastRenderedShifted = shifted;
+  lastRenderedSymbols = symbols;
+  lastRenderedUrlPanel = urlPanel;
+  lastRenderedLayoutId = layoutId;
+  lastSelectedKeyRect = curSelKeyRect;
 }
 
 void KeyboardEntryActivity::onComplete(std::string text) {

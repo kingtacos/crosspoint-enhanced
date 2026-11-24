@@ -105,14 +105,8 @@ void FileBrowserActivity::loadFiles() {
     return;
   }
 
-  // Size `files` once before the fill loop: doubling growth on a large folder
-  // holds the old and new string blocks live across the final realloc. The
-  // count-only pass reads no names, so filtered-out entries just over-reserve
-  // by a few slots.
-  size_t entryCount = 0;
-  for (auto file = root.openNextFile(); file; file = root.openNextFile()) ++entryCount;
-  root.rewindDirectory();
-  files.reserve(entryCount);
+  // Single-pass directory scan: avoids scanning every directory entry twice over SD SPI.
+  files.reserve(64);
 
   for (auto file = root.openNextFile(); file; file = root.openNextFile()) {
     file.getName(fileNameBuffer.get(), NAME_BUFFER_SIZE);
@@ -213,6 +207,7 @@ void FileBrowserActivity::onEnter() {
     basepath = "/";
     loadFiles();
   } else if (!root.isDirectory()) {
+    root.close();
     const std::string oldPath = basepath;
     basepath = FsHelpers::extractFolderPath(basepath);
     loadFiles();
@@ -222,6 +217,7 @@ void FileBrowserActivity::onEnter() {
     // The first screen build pulls the viewport to it (ListNav follow-on-build).
     nav.selected = static_cast<int>(findEntry(fileName));
   } else {
+    root.close();
     loadFiles();
   }
 }

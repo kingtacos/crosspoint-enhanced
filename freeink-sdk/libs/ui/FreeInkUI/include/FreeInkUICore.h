@@ -477,6 +477,40 @@ inline void forEachBitmapPixel(const Rect rect, const BitmapRef &src,
     return;
   const int x0 = rect.x + (rect.width - dstW) / 2;
   const int y0 = rect.y + (rect.height - dstH) / 2;
+  if (rotation == Rotation::None && dstW == bitmap.width &&
+      dstH == bitmap.height) {
+    const int dyStart = rect.y > y0 ? (rect.y - y0) : 0;
+    const int dyEnd =
+        (y0 + dstH > rect.bottom()) ? (rect.bottom() - y0) : dstH;
+    const int dxStart = rect.x > x0 ? (rect.x - x0) : 0;
+    const int dxEnd = (x0 + dstW > rect.right()) ? (rect.right() - x0) : dstW;
+    const uint8_t xorMask = maskInverted ? 0xFF : 0x00;
+    for (int dy = dyStart; dy < dyEnd; ++dy) {
+      const uint8_t *row = src.data + dy * bytesPerRow;
+      const int16_t py = static_cast<int16_t>(y0 + dy);
+      int dx = dxStart;
+      while (dx < dxEnd) {
+        const int byteIdx = dx >> 3;
+        const uint8_t b = static_cast<uint8_t>(row[byteIdx] ^ xorMask);
+        const int bitStart = dx & 7;
+        const int nextByteDx = (byteIdx + 1) << 3;
+        const int segEnd = nextByteDx < dxEnd ? nextByteDx : dxEnd;
+        if (b == 0) {
+          dx = segEnd;
+          continue;
+        }
+        const int bitEnd = segEnd - (byteIdx << 3);
+        const int basePx = x0 + (byteIdx << 3);
+        for (int bit = bitStart; bit < bitEnd; ++bit) {
+          if (b & (0x80 >> bit)) {
+            plot(static_cast<int16_t>(basePx + bit), py);
+          }
+        }
+        dx = segEnd;
+      }
+    }
+    return;
+  }
   for (int dy = 0; dy < dstH; ++dy) {
     const int py = y0 + dy;
     if (py < rect.y || py >= rect.bottom())
@@ -777,6 +811,43 @@ inline void layoutText(const DrawTarget &target, const Rect rect,
           : 1;
   const int16_t lh = target.lineHeight(style.font);
 
+  // Fast path: single-line text with no embedded newline that fits in rect.width.
+  // Avoids O(W^2) word-by-word memcpy + measureText and Pass 2 re-measurement.
+  const char *p = text;
+  while (*p == ' ')
+    ++p;
+  if (*p == '\0')
+    return;
+  {
+    const char *scan = p;
+    uint16_t len = 0;
+    bool hasNewline = false;
+    while (*scan != '\0' && len <= MAX_LINE_BYTES) {
+      if (*scan == '\n') {
+        hasNewline = true;
+        break;
+      }
+      ++scan;
+      ++len;
+    }
+    if (!hasNewline && len <= MAX_LINE_BYTES) {
+      const int16_t w = target.measureText(style.font, p, style).width;
+      if (w <= rect.width) {
+        const int16_t y = static_cast<int16_t>(
+            rect.y + (rect.height > lh ? (rect.height - lh) / 2 : 0));
+        int16_t x = rect.x;
+        if (style.align == TextAlign::Center)
+          x = static_cast<int16_t>(rect.x + (rect.width - w) / 2);
+        else if (style.align == TextAlign::Right)
+          x = static_cast<int16_t>(rect.right() - w);
+        if (x < rect.x)
+          x = rect.x;
+        emit(p, Rect{x, y, w, lh});
+        return;
+      }
+    }
+  }
+
   char buf[MAX_LINE_BYTES + 8];
   const auto widthOf = [&](const char *start, const uint16_t len,
                            const bool ellipsis) {
@@ -799,7 +870,6 @@ inline void layoutText(const DrawTarget &target, const Rect rect,
   };
   Range ranges[MAX_LINES];
   uint8_t lineCount = 0;
-  const char *p = text;
   while (*p != '\0' && lineCount < maxLines) {
     while (*p == ' ')
       ++p; // lines never start with spaces

@@ -84,17 +84,19 @@ SettingsSection sectionFor(const SettingInfo& setting) {
 constexpr size_t EXTRA_ROWS_PER_SECTION = 6;
 }  // namespace
 
-void SettingsActivity::rebuildSettings() {
-  // Pick up any fonts uploaded/deleted over the web server since the last
-  // reader activity ran — otherwise the font-family picker shows stale list.
-  sdFontSystem.refreshIfDirty();
+void SettingsActivity::rebuildSettings(const bool rescanExternal) {
+  if (rescanExternal) {
+    // Pick up any fonts uploaded/deleted over the web server since the last
+    // reader activity ran — otherwise the font-family picker shows stale list.
+    sdFontSystem.refreshIfDirty();
+    if (section == SettingsSection::Reader) {
+      cachedDictionaries.clear();
+      DictionaryRegistry::discover(cachedDictionaries);
+    }
+  }
 
-  // Rescan /dictionaries on every rebuild: cheap (one directory listing) and
-  // picks up dictionaries copied to the SD card since the last visit.
-  std::vector<DictionaryEntry> dictionaries;
-  DictionaryRegistry::discover(dictionaries);
-
-  auto all = getSettingsList(&sdFontSystem.registry(), &dictionaries);
+  auto all = getSettingsList(&sdFontSystem.registry(),
+                             section == SettingsSection::Reader ? &cachedDictionaries : nullptr);
 
   const size_t count = std::count_if(all.begin(), all.end(), [this](const SettingInfo& setting) {
     return sectionFor(setting) == section && showOnDevice(setting);
@@ -156,13 +158,26 @@ SettingsActivity::SettingsActivity(GfxRenderer& renderer, MappedInputManager& ma
 
 void SettingsActivity::onEnter() {
   UiListActivity::onEnter();
+  settingsDirty = false;
 
   preserveQuickResumeTimeoutOn =
       SETTINGS.quickResumeSleepScreen == CrossPointSettings::QUICK_RESUME_SLEEP_SCREEN::QUICK_RESUME_AFTER_TIMEOUT;
   quickResumeTimeoutAutoEnabled = false;
   syncQuickResumeTimeoutForSleepScreen(/*sleepScreenChanged=*/true, /*quickResumeTimeoutChanged=*/false);
 
-  rebuildSettings();
+  rebuildSettings(/*rescanExternal=*/true);
+}
+
+void SettingsActivity::flushSettingsIfDirty() {
+  if (settingsDirty) {
+    SETTINGS.saveToFile();
+    settingsDirty = false;
+  }
+}
+
+void SettingsActivity::onExit() {
+  flushSettingsIfDirty();
+  UiListActivity::onExit();
 }
 
 // Rebuilds rowValues_/rowItems_ (label + actionValue) for settings.
@@ -240,8 +255,11 @@ void SettingsActivity::toggleSelectedSetting() {
                        [this, valuePtr, sleepScreenChanged, quickResumeTimeoutChanged](int idx) {
                          SETTINGS.*valuePtr = idx;
                          syncQuickResumeTimeoutForSleepScreen(sleepScreenChanged, quickResumeTimeoutChanged);
-                         SETTINGS.saveToFile();
-                         rebuildSettings();
+                         settingsDirty = true;
+                         if (valuePtr == &CrossPointSettings::shortPwrBtn || valuePtr == &CrossPointSettings::uiTheme ||
+                             sleepScreenChanged || quickResumeTimeoutChanged) {
+                           rebuildSettings(false);
+                         }
                          applyUiSettingChange(valuePtr);
                        });
       requestUpdate();
@@ -258,8 +276,10 @@ void SettingsActivity::toggleSelectedSetting() {
       auto onSelect = [this, valueSetter, sleepScreenChanged, quickResumeTimeoutChanged](int idx) {
         valueSetter(idx);
         syncQuickResumeTimeoutForSleepScreen(sleepScreenChanged, quickResumeTimeoutChanged);
-        SETTINGS.saveToFile();
-        rebuildSettings();
+        settingsDirty = true;
+        if (sleepScreenChanged || quickResumeTimeoutChanged) {
+          rebuildSettings(false);
+        }
       };
       if (!setting.enumStringValues.empty()) {
         optionPopup.show(setting.nameId, setting.enumStringValues, cur, std::move(onSelect));
@@ -280,6 +300,7 @@ void SettingsActivity::toggleSelectedSetting() {
       SETTINGS.*(setting.valuePtr) = currentValue + setting.valueRange.step;
     }
   } else if (setting.type == SettingType::ACTION) {
+    flushSettingsIfDirty();
     auto resultHandler = [this](const ActivityResult&) { SETTINGS.saveToFile(); };
 
     switch (setting.action) {
@@ -356,7 +377,7 @@ void SettingsActivity::toggleSelectedSetting() {
         startActivityForResult(std::make_unique<FontDownloadActivity>(renderer, mappedInput),
                                [this](const ActivityResult&) {
                                  SETTINGS.saveToFile();
-                                 rebuildSettings();
+                                 rebuildSettings(/*rescanExternal=*/true);
                                });
         break;
       case SettingAction::TextSettings:
@@ -364,7 +385,7 @@ void SettingsActivity::toggleSelectedSetting() {
                                                                       TextSettingsActivity::Tab::Family),
                                [this](const ActivityResult&) {
                                  // TextSettingsActivity saves on each change; no save needed here.
-                                 rebuildSettings();
+                                 rebuildSettings(/*rescanExternal=*/true);
                                });
         break;
       case SettingAction::Language:
@@ -416,12 +437,19 @@ void SettingsActivity::toggleSelectedSetting() {
   }
 
   syncQuickResumeTimeoutForSleepScreen(sleepScreenChanged, quickResumeTimeoutChanged);
-  SETTINGS.saveToFile();
+  settingsDirty = true;
   const auto valuePtr = setting.valuePtr;  // rebuildSettings() replaces `setting`
-  rebuildSettings();
-  applyUiSettingChange(valuePtr);
-  // Rows can appear/disappear with a change (e.g. the footnote-back toggle).
-  nav.selected = std::min(selectedSetting, static_cast<int>(settings.size()) - 1);
+  const bool structuralChange = valuePtr == &CrossPointSettings::shortPwrBtn ||
+                                valuePtr == &CrossPointSettings::uiTheme || sleepScreenChanged ||
+                                quickResumeTimeoutChanged;
+  if (structuralChange) {
+    rebuildSettings(false);
+    applyUiSettingChange(valuePtr);
+    // Rows can appear/disappear with a change (e.g. the footnote-back toggle).
+    nav.selected = std::min(selectedSetting, static_cast<int>(settings.size()) - 1);
+  } else {
+    markInPlaceRowDirty();
+  }
 }
 
 void SettingsActivity::syncQuickResumeTimeoutForSleepScreen(bool sleepScreenChanged, bool quickResumeTimeoutChanged) {

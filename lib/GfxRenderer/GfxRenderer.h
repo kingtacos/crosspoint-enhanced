@@ -426,7 +426,7 @@ class GfxRenderer {
   // next differential would treat that content as already erased and leave
   // it on the glass. Such callers pass false so the baseline keeps tracking
   // what was last pushed.
-  void restoreBwBuffer(bool resyncPanelBaseline = true);
+  void restoreBwBuffer(bool resyncPanelBaseline = true, bool keepStored = false);
   // Free a stored buffer without restoring it (the page under it changed).
   void discardStoredBwBuffer() { freeBwBufferChunks(); }
   void cleanupGrayscaleWithFrameBuffer() const;

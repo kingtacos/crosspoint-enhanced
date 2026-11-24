@@ -506,32 +506,48 @@ void BaseTheme::drawRecentBookCover(GfxRenderer& renderer, Rect rect, const std:
   bool hasCoverImage = false;
 
   if (hasContinueReading && !recentBooks[0].coverBmpPath.empty()) {
-    // Try to get actual image dimensions from BMP header
+    // Cache BMP header dimensions when cover is already rendered so Up/Down moves do 0 SD opens.
+    static std::string cachedCoverPath;
+    static int cachedRectW = 0;
+    static int cachedRectH = 0;
+    static int cachedBookWidth = 0;
+    static bool cachedHasCover = false;
+
     const std::string coverBmpPath =
         UITheme::getCoverThumbPath(recentBooks[0].coverBmpPath, BaseMetrics::values.homeCoverHeight);
 
-    HalFile file;
-    if (Storage.openFileForRead("HOME", coverBmpPath, file)) {
-      Bitmap bitmap(file);
-      if (bitmap.parseHeaders() == BmpReaderError::Ok) {
-        hasCoverImage = true;
-        const int imgWidth = bitmap.getWidth();
-        const int imgHeight = bitmap.getHeight();
+    if (coverRendered && cachedCoverPath == coverBmpPath && cachedRectW == rect.width && cachedRectH == rect.height) {
+      hasCoverImage = cachedHasCover;
+      bookWidth = cachedBookWidth;
+    } else {
+      HalFile file;
+      if (Storage.openFileForRead("HOME", coverBmpPath, file)) {
+        Bitmap bitmap(file);
+        if (bitmap.parseHeaders() == BmpReaderError::Ok) {
+          hasCoverImage = true;
+          const int imgWidth = bitmap.getWidth();
+          const int imgHeight = bitmap.getHeight();
 
-        // Calculate width based on aspect ratio, maintaining baseHeight
-        if (imgWidth > 0 && imgHeight > 0) {
-          const float aspectRatio = static_cast<float>(imgWidth) / static_cast<float>(imgHeight);
-          bookWidth = static_cast<int>(baseHeight * aspectRatio);
+          // Calculate width based on aspect ratio, maintaining baseHeight
+          if (imgWidth > 0 && imgHeight > 0) {
+            const float aspectRatio = static_cast<float>(imgWidth) / static_cast<float>(imgHeight);
+            bookWidth = static_cast<int>(baseHeight * aspectRatio);
 
-          // Ensure width doesn't exceed reasonable limits (max 90% of screen width)
-          const int maxWidth = static_cast<int>(rect.width * 0.9f);
-          if (bookWidth > maxWidth) {
-            bookWidth = maxWidth;
+            // Ensure width doesn't exceed reasonable limits (max 90% of screen width)
+            const int maxWidth = static_cast<int>(rect.width * 0.9f);
+            if (bookWidth > maxWidth) {
+              bookWidth = maxWidth;
+            }
+          } else {
+            bookWidth = rect.width / 2;  // Fallback
           }
-        } else {
-          bookWidth = rect.width / 2;  // Fallback
         }
       }
+      cachedCoverPath = coverBmpPath;
+      cachedRectW = rect.width;
+      cachedRectH = rect.height;
+      cachedBookWidth = bookWidth;
+      cachedHasCover = hasCoverImage;
     }
   }
 

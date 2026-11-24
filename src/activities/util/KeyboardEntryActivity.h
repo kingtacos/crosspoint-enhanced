@@ -113,6 +113,12 @@ class KeyboardEntryActivity : public Activity {
   size_t lastRenderedTextHash = 0;
   size_t lastRenderedCursorPos = 0;
   bool lastRenderedCursorMode = false;
+  bool lastRenderedTextEmpty = true;
+  bool lastRenderedShifted = false;
+  bool lastRenderedSymbols = false;
+  bool lastRenderedUrlPanel = false;
+  freeink::ui::KeyboardLayoutId lastRenderedLayoutId = freeink::ui::KeyboardLayoutId::QwertyEn;
+  freeink::ui::Rect lastSelectedKeyRect{};
 
   void onComplete(std::string text);
   void onCancel();

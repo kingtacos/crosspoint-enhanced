@@ -2977,12 +2977,9 @@ void EpubReaderActivity::openOverlay(Overlay target) {
       overlayPageStored = renderer.storeBwBuffer();
     } else if (overlayPageStored) {
       // Overlay -> overlay: wipe the previous chrome (toolbar header, sheet,
-      // progress row) back to the clean page so none of it shows around or
-      // through the new sheet; re-store for the next transition. No baseline
-      // resync: the glass still shows the old chrome, and the differential
-      // must keep diffing against it to erase it.
-      renderer.restoreBwBuffer(/*resyncPanelBaseline=*/false);
-      overlayPageStored = renderer.storeBwBuffer();
+      // progress row) back to the clean page while keeping the 48 KB snapshot
+      // intact for the next transition (avoids free+malloc+memcpy thrash).
+      renderer.restoreBwBuffer(/*resyncPanelBaseline=*/false, /*keepStored=*/true);
     }
     renderOverlay();
     pushOverlayRefresh();

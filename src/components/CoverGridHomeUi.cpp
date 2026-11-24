@@ -162,6 +162,21 @@ void CoverGridHomeUi::draw(UiScreen& screen) {
     renderer.drawText(UI_10_FONT_ID, tabLabelRect.x + (tabLabelRect.width - w) / 2, tabLabelRect.y, label, true,
                       EpdFontFamily::BOLD);
   };
+  lastDockTopY = std::max<int>(0, tabLabelRect.y - 6);
+  if (dockOnlyPass) {
+    renderer.fillRect(0, lastDockTopY, renderer.getScreenWidth(), renderer.getScreenHeight() - lastDockTopY, false);
+    if (books->empty()) {
+      drawTabs(screen, fitTabWidth(tabRect.inset(fui::Insets{0, COVER_CELL_INSET, 0, COVER_CELL_INSET})));
+    } else if (gridBounds.width > 0) {
+      tabRect.x = gridBounds.x + grid.cellInset.left;
+      tabRect.width = gridBounds.width - grid.cellInset.left - grid.cellInset.right;
+      drawTabs(screen, fitTabWidth(tabRect));
+    } else {
+      drawTabs(screen, fitTabWidth(tabRect));
+    }
+    drawSelectedTabLabel();
+    return;
+  }
   if (books->empty()) {
     drawTabs(screen, fitTabWidth(tabRect.inset(fui::Insets{0, COVER_CELL_INSET, 0, COVER_CELL_INSET})));
     drawSelectedTabLabel();

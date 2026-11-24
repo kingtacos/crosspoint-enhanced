@@ -642,7 +642,7 @@ void InputManager::update() {
     lastState = state;
   }
 
-  if ((currentTime - lastDebounceTime) > DEBOUNCE_DELAY) {
+  if ((currentTime - lastDebounceTime) >= DEBOUNCE_DELAY) {
     if (state != currentState) {
       applyStateChange(state, currentTime);
     }

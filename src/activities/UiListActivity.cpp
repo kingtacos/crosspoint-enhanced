@@ -140,11 +140,11 @@ void UiListActivity::onRowAction(const fui::ActionEvent& event) {
 }
 
 bool UiListActivity::handleButtons() {
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+  if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
     onBackButton();
     return true;
   }
-  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+  if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
     const int selected = activeNav().selected;
     if (selected >= 0 && selected < listCount()) activateIndex(selected);
     return true;
@@ -265,12 +265,17 @@ void UiListActivity::render(RenderLock&&) {
     drawChrome();
     renderUi();
   }
+  afterRenderUi();
   drawFooter();
   const int count = listCount();
+  const int curTab = currentTabId();
   const auto& curNav = activeNav();
-  const bool rowSelectionOnlyMove = count > 0 && count == lastRenderedListCount && curNav.top == lastRenderedTop &&
-                                    curNav.selected != lastRenderedSelected && lastRenderedSelected >= 0;
-  if (rowSelectionOnlyMove) {
+  const bool sameViewport = count > 0 && count == lastRenderedListCount && curNav.top == lastRenderedTop &&
+                            curTab == lastRenderedTab && lastRenderedSelected >= 0;
+  const bool rowSelectionOnlyMove = sameViewport && curNav.selected != lastRenderedSelected;
+  const bool singleRowInPlace = sameViewport && curNav.selected == lastRenderedSelected && inPlaceRowDirty;
+  inPlaceRowDirty = false;
+  if (rowSelectionOnlyMove || singleRowInPlace) {
     if (lastRenderedSelectedY >= 0 && lastRenderedSelectedH > 0 && curNav.selectedRowY >= 0 &&
         curNav.selectedRowH > 0) {
       const int winTop = std::max(0, std::min<int>(lastRenderedSelectedY, curNav.selectedRowY) - 4);
@@ -292,6 +297,7 @@ void UiListActivity::render(RenderLock&&) {
   lastRenderedListCount = count;
   lastRenderedTop = curNav.top;
   lastRenderedSelected = curNav.selected;
+  lastRenderedTab = curTab;
   lastRenderedSelectedY = curNav.selectedRowY;
   lastRenderedSelectedH = curNav.selectedRowH;
 }

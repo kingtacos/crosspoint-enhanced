@@ -74,7 +74,11 @@ class UiTabListActivity : public UiListActivity {
   // default full-slot pill stretches across a third of the screen; screens
   // with more tabs (Settings) keep the default of 0 (fill the slot).
   int16_t tabPillMaxPad = 0;
+  int currentTabId() const override { return activeTab(); }
+  void afterRenderUi() override;
 
  private:
+  int16_t lastTabBarY = -1;
+  int16_t lastTabBarH = 0;
   static void tabActionTrampoline(const freeink::ui::ActionEvent& event, void* user);
 };

@@ -376,7 +376,7 @@ void HomeActivity::loop() {
   // Back is otherwise unused on the home menu: open the most recently read
   // book directly (recentBooks is most-recent-first and already pruned of
   // files missing from the SD card).
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back) && hasContinueReading && !recentBooks.empty()) {
+  if (mappedInput.wasPressed(MappedInputManager::Button::Back) && hasContinueReading && !recentBooks.empty()) {
     onRecentBookSelected(recentBooks[0].path);
     return;
   }
@@ -388,7 +388,7 @@ void HomeActivity::loop() {
       activateSelection();
       return;
     }
-    if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+    if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
       activateSelection();
       return;
     }
@@ -473,7 +473,7 @@ void HomeActivity::loop() {
     return;
   }
 
-  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+  if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
     activateSelection();
   }
 }
@@ -486,22 +486,29 @@ void HomeActivity::render(RenderLock&&) {
   // self-insets in drawHeader, so only the cover/menu need it here.
   const Rect content = UITheme::getInstance().getContentArea(renderer);
 
-  renderer.clearScreen();
   if (coverGridUi) {
+    const int base = static_cast<int>(recentBooks.size());
+    const bool dockOnlyChange =
+        firstRenderDone && lastRenderedSelector >= base && selectorIndex >= base && coverGridUi->dockTopY() > 0;
     coverGridUi->setSelection(selectorIndex);
-    UITheme::getInstance().drawCoverGridHome(*coverGridUi);
+    if (dockOnlyChange) {
+      coverGridUi->setDockOnlyPass(true);
+      UITheme::getInstance().drawCoverGridHome(*coverGridUi);
+      coverGridUi->setDockOnlyPass(false);
+    } else {
+      renderer.clearScreen();
+      UITheme::getInstance().drawCoverGridHome(*coverGridUi);
+    }
     // Front Left/Right walk the tabs, so their hints read Left/Right; the
     // side page buttons (unhinted) walk the covers.
     const auto labels = mappedInput.mapLabels(hasContinueReading ? tr(STR_RESUME) : "", tr(STR_SELECT),
                                               tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT));
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-    const int base = static_cast<int>(recentBooks.size());
-    const bool dockOnlyChange = firstRenderDone && lastRenderedSelector >= base && selectorIndex >= base;
     lastRenderedSelector = selectorIndex;
     if (dockOnlyChange) {
-      // Hardware partial-window refresh of ONLY the bottom dock + tab label (~120 ms, zero cover flicker).
-      const int dockH = std::min(pageHeight, 140);
-      renderer.displayWindow(0, pageHeight - dockH, pageWidth, dockH);
+      // Hardware partial-window refresh of ONLY the bottom dock + tab label (zero cover redraw / SD reads).
+      const int dockY = coverGridUi->dockTopY();
+      renderer.displayWindow(0, dockY, pageWidth, std::max(0, pageHeight - dockY));
     } else {
       renderer.displayBuffer(HalDisplay::FAST_REFRESH);
     }
@@ -538,6 +545,7 @@ void HomeActivity::render(RenderLock&&) {
     }
     return;
   }
+  renderer.clearScreen();
   bool bufferRestored = coverRendered && coverBufferStored && restoreCoverBuffer();
 
   // Band spans topPadding..homeTopPadding: the cover tile starts at the fixed
@@ -603,8 +611,16 @@ void HomeActivity::render(RenderLock&&) {
   const bool menuOnlyMove = firstRenderDone && recentsLoaded && lastRenderedSelector >= menuBaseIndex &&
                             selectorIndex >= menuBaseIndex && lastRenderedSelector != selectorIndex;
   if (menuOnlyMove) {
-    // Hardware partial-window refresh of the menu band only so the top book cover never flickers.
-    renderer.displayWindow(0, menuY, pageWidth, std::max(0, pageHeight - menuY));
+    // Hardware partial-window refresh of only the 2 changed menu rows so the top book cover never flickers.
+    const int rowH = GUI.getMenuRowHeight(renderer);
+    const int rowPitch = rowH + metrics.menuSpacing;
+    const int prevRow = lastRenderedSelector - menuBaseIndex;
+    const int curRow = selectorIndex - menuBaseIndex;
+    const int minRow = std::min(prevRow, curRow);
+    const int maxRow = std::max(prevRow, curRow);
+    const int winTop = std::max(0, menuY + minRow * rowPitch - 4);
+    const int winBot = std::min(pageHeight, menuY + maxRow * rowPitch + rowH + 4);
+    renderer.displayWindow(0, winTop, pageWidth, std::max(0, winBot - winTop));
   } else {
     renderer.displayBuffer(HalDisplay::FAST_REFRESH);
   }

@@ -151,7 +151,6 @@ void CatalogActivity::launchWifiSelection() {
     return;
   }
   state = State::WIFI_SELECTION;
-  requestUpdate();
   startActivityForResult(std::move(wifi), [this](const ActivityResult& result) {
     if (result.isCancelled)
       wifiSelectionCancelled();
@@ -170,7 +169,6 @@ void CatalogActivity::launchSearch() {
     return;
   }
   state = State::SEARCH_INPUT;
-  requestUpdate();
   startActivityForResult(std::move(keyboard), [this](const ActivityResult& result) {
     state = State::BROWSING;
     if (!result.isCancelled)
@@ -267,7 +265,7 @@ void CatalogActivity::onDownloadProgress(const size_t downloaded, const size_t t
       now - lastProgressUpdateMs >= 1000) {
     lastRenderedPercent = percent;
     lastProgressUpdateMs = now;
-    requestUpdate(true);
+    requestUpdate(false);
   }
 }
 

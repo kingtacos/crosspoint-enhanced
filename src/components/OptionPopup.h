@@ -120,8 +120,8 @@ class OptionPopup {
 
     return handleButtons(input.wasPressed(MappedInputManager::Button::NavPrevious),
                          input.wasPressed(MappedInputManager::Button::NavNext),
-                         input.wasReleased(MappedInputManager::Button::Confirm),
-                         input.wasReleased(MappedInputManager::Button::Back), requestUpdate);
+                         input.wasPressed(MappedInputManager::Button::Confirm),
+                         input.wasPressed(MappedInputManager::Button::Back), requestUpdate);
   }
 
   bool handleButtons(const bool previous, const bool next, const bool confirm, const bool back,
@@ -151,10 +151,20 @@ class OptionPopup {
 
   bool processRender(GfxRenderer& renderer, const MappedInputManager& input) const {
     if (!active) return false;
-    const auto popupLabels = input.mapLabels(tr(STR_BACK), tr(STR_SELECT), tr(STR_DIR_UP), tr(STR_DIR_DOWN));
-    GUI.drawButtonHints(renderer, popupLabels.btn1, popupLabels.btn2, popupLabels.btn3, popupLabels.btn4);
-    render(renderer);
-    renderer.displayBuffer();
+    if (firstDraw) {
+      const auto popupLabels = input.mapLabels(tr(STR_BACK), tr(STR_SELECT), tr(STR_DIR_UP), tr(STR_DIR_DOWN));
+      GUI.drawButtonHints(renderer, popupLabels.btn1, popupLabels.btn2, popupLabels.btn3, popupLabels.btn4);
+      render(renderer);
+      renderer.displayBuffer();
+      firstDraw = false;
+    } else {
+      render(renderer);
+      if (lastDialogRect.width > 0 && lastDialogRect.height > 0) {
+        renderer.displayWindow(lastDialogRect.x, lastDialogRect.y, lastDialogRect.width, lastDialogRect.height);
+      } else {
+        renderer.displayBuffer();
+      }
+    }
     return true;
   }
 
@@ -247,6 +257,7 @@ class OptionPopup {
         fui::clampI16(std::min<int>(screen.width * 3 / 4, screen.width - metrics.optionPopupDialogSideMargin * 2));
     const int16_t height = fui::clampI16(fui::optionDialogHeight(target, props, width), 0, screen.height);
     const fui::Rect dialogRect = fui::centeredRect(screen, fui::Size{width, height});
+    lastDialogRect = dialogRect;
 
     // Chrome guard first, options after: route() scans newest-first, so the
     // option buttons win inside the dialog and the guard absorbs the rest.
@@ -264,6 +275,7 @@ class OptionPopup {
   // away, e.g. its host screen closes from outside the popup's own input).
   void dismiss() {
     active = false;
+    firstDraw = true;
     onSelectCallback = nullptr;
   }
 
@@ -282,6 +294,8 @@ class OptionPopup {
     onSelectCallback = std::move(onSelect);
     message.clear();
     uiReady = false;
+    firstDraw = true;
+    lastDialogRect = {};
     active = count > 0;
   }
 
@@ -296,4 +310,6 @@ class OptionPopup {
   // uiReady closes the rebuild window exactly like UiListActivity::uiReady.
   mutable freeink::ui::InteractionBuffer<INTERACTION_CAPACITY> interactions;
   mutable std::atomic<bool> uiReady{false};
+  mutable freeink::ui::Rect lastDialogRect{};
+  mutable bool firstDraw = true;
 };

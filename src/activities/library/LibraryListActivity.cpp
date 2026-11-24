@@ -168,13 +168,9 @@ void LibraryListActivity::resolvePinned() {
     for (int i = 0; i < pinnedTotal; i++) {
       const std::string& path = books[static_cast<size_t>(i)].path;
       identities[i].pathHash = library::clixPathHash(path.data(), path.size());
-      // Size is only a lookup prefilter; 0 (stat failed, e.g. the index handle
-      // is the card's one open reader) falls back to hash-only matching.
+      // Size is only a lookup prefilter; 0 uses hash-only matching and skips up
+      // to 10 redundant Storage.openFileForRead() calls on every Library entry.
       identities[i].fileSize = 0;
-      HalFile file;
-      if (Storage.openFileForRead("LIB", path.c_str(), file)) {
-        identities[i].fileSize = static_cast<uint32_t>(file.fileSize());
-      }
     }
     if (!index.recentRowsFor(identities, pinnedTotal, pinnedAscRows)) {
       // Without the match the overlay would duplicate every pinned book that is
@@ -184,6 +180,7 @@ void LibraryListActivity::resolvePinned() {
     }
   }
   refreshOverlap();
+  invalidateWindowCache();
 }
 
 void LibraryListActivity::refreshOverlap() {
@@ -629,6 +626,7 @@ void LibraryListActivity::applyFilter() {
   filtered.reset();
   filteredCount = 0;
   filterFailed = false;
+  invalidateWindowCache();
   // The header shows the active query in place of the screen title, so the
   // reader can see what narrowed the list without reopening the keyboard.
   headerSearchTitle = query.empty() ? std::string() : "“" + query + "”";
@@ -705,10 +703,12 @@ void LibraryListActivity::rebuildActionTrampoline(const fui::ActionEvent&, void*
 // Title and author for one entry, read straight from the index. Only ever
 // called for rows about to be drawn, so at most a screenful of strings exists
 // at once.
-bool LibraryListActivity::rowTextFor(const int entry, std::string& title, std::string& author, std::string* fileName) {
+bool LibraryListActivity::rowTextFor(const int entry, std::string& title, std::string& author, std::string* fileName,
+                                     uint32_t* titleInitial) {
   title.clear();
   author.clear();
   if (fileName) fileName->clear();
+  if (titleInitial) *titleInitial = 0;
   if (entry < pinnedCount()) {
     const auto& books = RECENT_BOOKS.getBooks();
     if (entry < 0 || entry >= static_cast<int>(books.size())) return false;
@@ -726,6 +726,9 @@ bool LibraryListActivity::rowTextFor(const int entry, std::string& title, std::s
     // Re-parsing the name here would throw that away, and only works while the
     // name still looks like "Title - Author".
     index.readRowDisplay(record, title, author, fileName);
+    if (titleInitial) {
+      *titleInitial = library::foldedGroupInitial(std::string_view(record.fold, record.foldLen));
+    }
   }
   if (title.empty()) title = tr(STR_LIBRARY_UNKNOWN_TITLE);
   return true;
@@ -769,7 +772,7 @@ bool LibraryListActivity::handleButtons() {
     return true;
   }
 
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+  if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
     handleBackAction();
     return true;
   }
@@ -845,59 +848,73 @@ void LibraryListActivity::buildRows(UiScreen& screen) {
 
   // Keep one extra entry in the reusable window for a clipped trailing row.
   const size_t cap = static_cast<size_t>(nav.visibleRows > 0 ? nav.visibleRows : 1) + 1;
-  if (winTitles.size() < cap) winTitles.resize(cap);
-  if (winAuthors.size() < cap) winAuthors.resize(cap);
-  if (!groupsCollapsed && winHeaders.size() < cap) winHeaders.resize(cap);
-  winItems.clear();
-  if (winItems.capacity() < cap) winItems.reserve(cap);
-
-  int rows = 0;
-  int headers = 0;
-  uint32_t previousInitial = 0;
-  std::string rowFile;
-  rowFile.reserve(128);
   // Capture this after syncTabListViewport(), which may clamp nav.top.
   const int windowStart = static_cast<int>(props.topIndex);
-  for (int entry = windowStart; entry < count && rows < static_cast<int>(cap); entry++) {
-    std::string& title = winTitles[static_cast<size_t>(rows)];
-    std::string& author = winAuthors[static_cast<size_t>(rows)];
-    fui::ListItem item;
-    if (groupsCollapsed) {
-      const int bookEntry = groupStarts[entry];
-      if (authorGrouped) {
-        rowTextFor(bookEntry, title, author);
-        formatAuthorHeading(author, title);
-      } else {
-        formatInitialHeading(titleInitialFor(bookEntry), title);
-      }
-    } else {
-      if (!rowTextFor(entry, title, author, &rowFile)) continue;
-      uint32_t initial = 0;
-      bool startsGroup = false;
-      if (authorGrouped) {
-        startsGroup = rows == 0 || author != winAuthors[static_cast<size_t>(rows - 1)];
-      } else if (grouped) {
-        initial = titleInitialFor(entry);
-        startsGroup = rows == 0 || initial != previousInitial;
-        previousInitial = initial;
-      }
-      if (startsGroup) {
-        std::string& heading = winHeaders[static_cast<size_t>(headers++)];
-        if (authorGrouped)
-          formatAuthorHeading(author, heading);
-        else
-          formatInitialHeading(initial, heading);
-        item.sectionHeading = heading.c_str();
-      }
-      if (!authorGrouped && !author.empty()) item.subtitle = author.c_str();
-    }
 
-    item.label = title.c_str();
-    // Group headings stay bare; every book row gets its file-type icon.
-    if (!groupsCollapsed && !rowFile.empty()) item.icon = listIconFor(UITheme::getFileIcon(rowFile), 32);
-    item.actionValue = static_cast<int16_t>(entry);
-    winItems.push_back(item);
-    rows++;
+  const bool cacheHit = winCacheValid && winCacheStart == windowStart && winCacheCap == cap &&
+                        winCacheCount == count && winCacheTab == activeTabIndex && winCacheSort == sortOrder &&
+                        winCacheCollapsed == groupsCollapsed;
+
+  int rows = static_cast<int>(winItems.size());
+  if (!cacheHit) {
+    if (winTitles.size() < cap) winTitles.resize(cap);
+    if (winAuthors.size() < cap) winAuthors.resize(cap);
+    if (!groupsCollapsed && winHeaders.size() < cap) winHeaders.resize(cap);
+    winItems.clear();
+    if (winItems.capacity() < cap) winItems.reserve(cap);
+
+    rows = 0;
+    int headers = 0;
+    uint32_t previousInitial = 0;
+    std::string rowFile;
+    rowFile.reserve(128);
+    for (int entry = windowStart; entry < count && rows < static_cast<int>(cap); entry++) {
+      std::string& title = winTitles[static_cast<size_t>(rows)];
+      std::string& author = winAuthors[static_cast<size_t>(rows)];
+      fui::ListItem item;
+      if (groupsCollapsed) {
+        const int bookEntry = groupStarts[entry];
+        if (authorGrouped) {
+          rowTextFor(bookEntry, title, author);
+          formatAuthorHeading(author, title);
+        } else {
+          formatInitialHeading(titleInitialFor(bookEntry), title);
+        }
+      } else {
+        uint32_t initial = 0;
+        if (!rowTextFor(entry, title, author, &rowFile, (!authorGrouped && grouped) ? &initial : nullptr)) continue;
+        bool startsGroup = false;
+        if (authorGrouped) {
+          startsGroup = rows == 0 || author != winAuthors[static_cast<size_t>(rows - 1)];
+        } else if (grouped) {
+          startsGroup = rows == 0 || initial != previousInitial;
+          previousInitial = initial;
+        }
+        if (startsGroup) {
+          std::string& heading = winHeaders[static_cast<size_t>(headers++)];
+          if (authorGrouped)
+            formatAuthorHeading(author, heading);
+          else
+            formatInitialHeading(initial, heading);
+          item.sectionHeading = heading.c_str();
+        }
+        if (!authorGrouped && !author.empty()) item.subtitle = author.c_str();
+      }
+
+      item.label = title.c_str();
+      // Group headings stay bare; every book row gets its file-type icon.
+      if (!groupsCollapsed && !rowFile.empty()) item.icon = listIconFor(UITheme::getFileIcon(rowFile), 32);
+      item.actionValue = static_cast<int16_t>(entry);
+      winItems.push_back(item);
+      rows++;
+    }
+    winCacheValid = true;
+    winCacheStart = windowStart;
+    winCacheCap = cap;
+    winCacheCount = count;
+    winCacheTab = activeTabIndex;
+    winCacheSort = sortOrder;
+    winCacheCollapsed = groupsCollapsed;
   }
 
   props.items = winItems.data();

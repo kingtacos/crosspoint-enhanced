@@ -455,7 +455,23 @@ void OpdsBookBrowserActivity::fetchFeed(const std::string& path) {
 void OpdsBookBrowserActivity::rebuildRowItems() {
   rowItems.clear();
   rowItems.reserve(entries.size());
-  // One SD lookup per book row, once per feed load (not per repaint).
+  // Scan download folder once into a sorted list instead of 50-100 Storage.exists() calls.
+  std::vector<std::string> existingFiles;
+  const char* folder = SETTINGS.opdsDownloadFolder[0] != '\0' ? SETTINGS.opdsDownloadFolder : "/";
+  if (auto dir = Storage.open(folder)) {
+    if (dir.isDirectory()) {
+      char nameBuf[128];
+      for (auto f = dir.openNextFile(); f; f = dir.openNextFile()) {
+        if (!f.isDirectory()) {
+          f.getName(nameBuf, sizeof(nameBuf));
+          if (nameBuf[0] != '\0') existingFiles.emplace_back(nameBuf);
+        }
+      }
+    }
+    dir.close();
+  }
+  std::sort(existingFiles.begin(), existingFiles.end());
+
   savedRows.assign(entries.size(), 0);
   for (const auto& entry : entries) {
     fui::ListItem item;
@@ -467,10 +483,13 @@ void OpdsBookBrowserActivity::rebuildRowItems() {
     if (entry.type == OpdsEntryType::NAVIGATION) item.value = entry.detail.empty() ? ">" : entry.detail.c_str();
     // Purchases show their price in the value column.
     if (entry.type == OpdsEntryType::BOOK && entry.purchase && !entry.detail.empty()) item.value = entry.detail.c_str();
-    if (entry.type == OpdsEntryType::BOOK && !entry.purchase && !entry.lcpLicense &&
-        Storage.exists(bookPath(entry).c_str())) {
-      savedRows[rowItems.size()] = 1;
-      item.value = tr(STR_OPDS_SAVED);
+    if (entry.type == OpdsEntryType::BOOK && !entry.purchase && !entry.lcpLicense && !existingFiles.empty()) {
+      const std::string fname =
+          opdsBookFilename(entry.author, entry.title, static_cast<OpdsFilenameFormat>(SETTINGS.opdsFilenameFormat));
+      if (std::binary_search(existingFiles.begin(), existingFiles.end(), fname)) {
+        savedRows[rowItems.size()] = 1;
+        item.value = tr(STR_OPDS_SAVED);
+      }
     }
     item.actionValue = static_cast<int16_t>(rowItems.size());
     rowItems.push_back(item);

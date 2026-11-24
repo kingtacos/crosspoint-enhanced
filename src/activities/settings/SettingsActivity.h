@@ -8,6 +8,7 @@
 
 #include "CrossPointSettings.h"
 #include "SettingsSection.h"
+#include "util/DictionaryRegistry.h"
 #include "activities/UiListActivity.h"
 #include "components/OptionPopup.h"
 
@@ -189,6 +190,8 @@ class SettingsActivity final : public UiListActivity {
 
   bool preserveQuickResumeTimeoutOn = false;
   bool quickResumeTimeoutAutoEnabled = false;
+  bool settingsDirty = false;
+  std::vector<DictionaryEntry> cachedDictionaries;
 
   OptionPopup optionPopup;
 
@@ -198,7 +201,8 @@ class SettingsActivity final : public UiListActivity {
   std::vector<std::string> rowValues_;
   std::vector<freeink::ui::ListItem> rowItems_;
 
-  void rebuildSettings();
+  void rebuildSettings(bool rescanExternal = false);
+  void flushSettingsIfDirty();
   void rebuildRowItems();
   void toggleSelectedSetting();
   void openSleepTimeoutPicker();
@@ -216,5 +220,6 @@ class SettingsActivity final : public UiListActivity {
  public:
   SettingsActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, SettingsSection section);
   void onEnter() override;
+  void onExit() override;
   void render(RenderLock&& lock) override;
 };

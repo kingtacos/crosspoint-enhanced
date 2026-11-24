@@ -1155,7 +1155,7 @@ void loop() {
     RenderLock lock(RenderLock::Mode::Try);
     if (!lock.ownsLock()) {
       // Let rendering advance without treating lock contention as idle.
-      delay(10);
+      delay(4);
       return;
     }
     skipLoopDelay = activityManager.skipLoopDelay();

@@ -85,6 +85,12 @@ class UiListActivity : public Activity, protected UiAppHost {
   void syncListViewport(UiScreen& screen, freeink::ui::ListProps& props, int selectionOffset = 0);
   // Move the selection to index and pull the viewport to it.
   void moveSelectionTo(int index);
+  // Hook for tabbed lists to prevent cross-tab windowing and report tab bar bounds.
+  virtual int currentTabId() const { return 0; }
+  virtual void afterRenderUi() {}
+  // Mark that only the currently selected row's value changed (e.g. a setting toggle)
+  // so render() can issue a tight 1-row displayWindow() instead of a full refresh.
+  void markInPlaceRowDirty() { inPlaceRowDirty = true; }
 
   // --- shared state ----------------------------------------------------------
   // Selection + viewport (selected/top/visibleRows/followOnBuild). Access via
@@ -94,8 +100,10 @@ class UiListActivity : public Activity, protected UiAppHost {
   int lastRenderedListCount = -1;
   int lastRenderedTop = -1;
   int lastRenderedSelected = -1;
+  int lastRenderedTab = -1;
   int16_t lastRenderedSelectedY = -1;
   int16_t lastRenderedSelectedH = 0;
+  bool inPlaceRowDirty = false;
 
  private:
   static void screenTrampoline(UiScreen& screen, void* user);

@@ -22,6 +22,8 @@ class CoverGridHomeUi final : public UiAppHost {
   void begin(const std::vector<RecentBook>& books, bool hasOpds, bool hasContinueReading, bool hasAnnasArchive);
   void refreshCoverPaths();
   void setSelection(int selection) { selected = selection; }
+  void setDockOnlyPass(bool dockOnly) { dockOnlyPass = dockOnly; }
+  int dockTopY() const { return lastDockTopY; }
   int selectedAction(const MappedInputManager& input);
   // Exact generation height, shared by every slot and recorded during draw.
   // Thumbs must be generated at the drawn size: rescaling a dithered 1-bit
@@ -49,6 +51,8 @@ class CoverGridHomeUi final : public UiAppHost {
   std::array<std::string, MAX_BOOKS> coverPaths;
   int thumbHeight = 0;
   bool thumbHeightChanged = false;
+  bool dockOnlyPass = false;
+  int lastDockTopY = -1;
   int selected = 0;
   int pending = -1;
   int progress = -1;

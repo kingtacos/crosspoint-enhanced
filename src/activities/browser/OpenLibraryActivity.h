@@ -80,7 +80,7 @@ class OpenLibraryActivity final : public CatalogActivity {
   void openBookDetail(int index);
   void returnToBookList();
   void rebuildHomeRows();
-  void rebuildBookRows();
+  void rebuildBookRows(bool checkStorage = true);
   void rebuildDetailRows();
   void releaseBooks();
   bool isSavedRow(int index) const {

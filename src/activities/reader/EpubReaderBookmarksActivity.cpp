@@ -282,9 +282,7 @@ void EpubReaderBookmarksActivity::buildScreen(UiScreen& screen) {
   screen.list(props);
 }
 
-void EpubReaderBookmarksActivity::render(RenderLock&&) {
-  renderer.clearScreen();
-
+void EpubReaderBookmarksActivity::drawChrome() {
   const auto pageWidth = renderer.getScreenWidth();
   const auto orientation = renderer.getOrientation();
   // Landscape orientation: reserve a horizontal gutter for button hints.
@@ -302,14 +300,18 @@ void EpubReaderBookmarksActivity::render(RenderLock&&) {
   const int titleX =
       contentX + (contentWidth - renderer.getTextWidth(UI_12_FONT_ID, tr(STR_BOOKMARKS), EpdFontFamily::BOLD)) / 2;
   renderer.drawText(UI_12_FONT_ID, titleX, 15 + contentY, tr(STR_BOOKMARKS), true, EpdFontFamily::BOLD);
+}
 
-  renderUi();
-
-  if (confirmPopup.processRender(renderer, mappedInput)) return;
-
+void EpubReaderBookmarksActivity::drawFooter() {
   const auto confirmLabel = bookmarks.size() > 0 ? tr(STR_SELECT) : "";
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), confirmLabel, tr(STR_DIR_UP), tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+}
 
-  renderer.displayBuffer();
+void EpubReaderBookmarksActivity::render(RenderLock&& lock) {
+  if (confirmPopup.processRender(renderer, mappedInput)) {
+    lastRenderedSelected = -1;
+    return;
+  }
+  UiListActivity::render(std::move(lock));
 }

@@ -95,6 +95,14 @@ void UiTabListActivity::syncTabListViewport(UiScreen& screen, fui::ListProps& pr
   syncListViewport(screen, props, 1);
 }
 
+void UiTabListActivity::afterRenderUi() {
+  if (ringPos() == 0 && lastTabBarY >= 0 && lastTabBarH > 0) {
+    auto& curNav = activeNav();
+    curNav.selectedRowY = lastTabBarY;
+    curNav.selectedRowH = lastTabBarH;
+  }
+}
+
 void UiTabListActivity::buildTabBar(UiScreen& screen) {
   const auto& metrics = UITheme::getInstance().getMetrics();
 
@@ -186,6 +194,8 @@ void UiTabListActivity::buildTabBar(UiScreen& screen) {
   const fui::Rect tabRect{static_cast<int16_t>(contentTabRect.x - safeRect.x), contentTabRect.y,
                           static_cast<int16_t>(contentTabRect.width + frameRect.width - safeRect.width),
                           contentTabRect.height};
+  lastTabBarY = tabRect.y;
+  lastTabBarH = tabRect.height;
   // Focused band wash is the Lyra treatment; legacy RoundedRaff keeps the
   // band plain in both states.
   if (tabsFocused && !metrics.tabPillFullSlot) {
