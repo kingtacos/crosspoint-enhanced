@@ -935,13 +935,14 @@ void Ssd1677Driver::setCustomLut(EpdBus& bus, bool enabled, const unsigned char*
     return;
   }
 
-  // First 105 bytes: VS + TP/RP + frame rate — send in one SPI burst instead of
-  // 105 separate SPI transactions.
+  // First 105 bytes: VS + TP/RP + frame rate — send in one SPI burst with a
+  // proper CS toggle between CMD_WRITE_LUT and the data payload (matching writeRam).
   uint8_t lutBuf[105];
   for (uint16_t i = 0; i < 105; i++) {
     lutBuf[i] = pgm_read_byte(&data[i]);
   }
-  bus.cmdData(CMD_WRITE_LUT, lutBuf, sizeof(lutBuf));
+  bus.cmd(CMD_WRITE_LUT);
+  bus.data(lutBuf, sizeof(lutBuf));
   // When byte 105 (VGH) is non-zero, apply the LUT's voltage/VCOM tail;
   // when 0x00, leave the panel's factory-calibrated OTP voltages & VCOM intact.
   const uint8_t vgh = pgm_read_byte(&data[105]);
