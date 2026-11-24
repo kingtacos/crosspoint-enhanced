@@ -29,6 +29,7 @@ HOT_O3_SEGMENTS = (
     "/miniz/",
     "/JPEGDEC/",
     "/PNGdec/",
+    "/GameBoyActivity.cpp",
 )
 
 

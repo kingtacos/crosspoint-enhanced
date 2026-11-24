@@ -16,6 +16,7 @@
 #include "MappedInputManager.h"
 #include "RecentBooksStore.h"
 #include "activities/util/ConfirmationActivity.h"
+#include "activities/util/GameBoyActivity.h"
 #include "activities/util/KeyboardEntryActivity.h"
 #include "components/UITheme.h"
 #include "components/UiAppHelpers.h"
@@ -132,7 +133,7 @@ void FileBrowserActivity::loadFiles() {
           files.emplace_back(filename);
         }
       } else if (FsHelpers::hasReflowableBookExtension(filename) || FsHelpers::hasXtcExtension(filename) ||
-                 FsHelpers::hasImageExtension(filename)) {
+                 FsHelpers::hasImageExtension(filename) || FsHelpers::checkFileExtension(filename, ".gb")) {
         files.emplace_back(filename);
       }
     }
@@ -371,7 +372,11 @@ void FileBrowserActivity::activateSelected() {
   } else {
     const std::string fullPath = basepath + entry;
     lock.unlock();  // onSelectBook launches an activity; don't hold the lock across it
-    onSelectBook(fullPath);
+    if (FsHelpers::checkFileExtension(fullPath, ".gb")) {
+      activityManager.pushActivity(makeUniqueNoThrow<GameBoyActivity>(renderer, mappedInput, fullPath));
+    } else {
+      onSelectBook(fullPath);
+    }
   }
 }
 
