@@ -495,7 +495,16 @@ void HomeActivity::render(RenderLock&&) {
     const auto labels = mappedInput.mapLabels(hasContinueReading ? tr(STR_RESUME) : "", tr(STR_SELECT),
                                               tr(STR_DIR_LEFT), tr(STR_DIR_RIGHT));
     GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
-    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+    const int base = static_cast<int>(recentBooks.size());
+    const bool dockOnlyChange = firstRenderDone && lastRenderedSelector >= base && selectorIndex >= base;
+    lastRenderedSelector = selectorIndex;
+    if (dockOnlyChange) {
+      // Hardware partial-window refresh of ONLY the bottom dock + tab label (~120 ms, zero cover flicker).
+      const int dockH = std::min(pageHeight, 140);
+      renderer.displayWindow(0, pageHeight - dockH, pageWidth, dockH);
+    } else {
+      renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+    }
     // Slot heights are recorded during the draw above; a change (first layout
     // pass, orientation switch) means the paths must point at those sizes and
     // any missing thumbs must be generated. Refreshing the paths right away
@@ -577,11 +586,10 @@ void HomeActivity::render(RenderLock&&) {
     menuIcons.insert(menuIcons.begin(), Book);
   }
 
+  const int menuY = metrics.homeTopPadding + metrics.homeCoverTileHeight + metrics.homeMenuTopOffset;
   GUI.drawButtonMenu(
       renderer,
-      Rect{content.x, metrics.homeTopPadding + metrics.homeCoverTileHeight + metrics.homeMenuTopOffset, content.width,
-           pageHeight - (metrics.headerHeight + metrics.homeTopPadding + metrics.verticalSpacing +
-                         metrics.homeMenuTopOffset + metrics.buttonHintsHeight)},
+      Rect{content.x, menuY, content.width, std::max(0, pageHeight - menuY - metrics.buttonHintsHeight)},
       static_cast<int>(menuItems.size()),
       metrics.homeContinueReadingInMenu ? selectorIndex : selectorIndex - recentBooks.size(),
       [&menuItems](int index) { return std::string(menuItems[index]); },

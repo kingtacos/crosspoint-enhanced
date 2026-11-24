@@ -14,6 +14,7 @@ class HomeActivity final : public Activity {
   std::unique_ptr<CoverGridHomeUi> coverGridUi;
   ButtonNavigator buttonNavigator;
   int selectorIndex = 0;
+  int lastRenderedSelector = -1;
   bool recentsLoading = false;
   bool recentsLoaded = false;
   bool firstRenderDone = false;

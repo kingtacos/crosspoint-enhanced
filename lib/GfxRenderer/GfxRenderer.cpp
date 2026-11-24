@@ -454,6 +454,13 @@ static AlignedMemRect screenRectToAlignedMemRect(GfxRenderer::Orientation orient
   return out;
 }
 
+void GfxRenderer::displayWindow(int x, int y, int width, int height) const {
+  const auto mem = screenRectToAlignedMemRect(orientation, x, y, width, height, display.getDisplayWidth(),
+                                              display.getDisplayHeight());
+  if (!mem.valid) return;
+  display.displayWindow(mem.x, mem.y, mem.w, mem.h);
+}
+
 enum class TextRotation { None, Rotated90CW };
 
 // Shared glyph rendering logic for normal and rotated text.

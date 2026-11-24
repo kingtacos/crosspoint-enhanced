@@ -33,8 +33,8 @@ constexpr ThemeMetrics values = {.batteryWidth = 15,
                                  // A centered clock needs no left title reserve, so RoundedRaff
                                  // can show one after all.
                                  .headerShowsClock = true,
-                                 .menuRowHeight = 42,  // not authoritative: getMenuRowHeight() derives the drawn height
-                                 .menuSpacing = 6,
+                                 .menuRowHeight = 38,  // not authoritative: getMenuRowHeight() derives the drawn height
+                                 .menuSpacing = 4,
                                  .tabSpacing = 10,
                                  .tabBarHeight = 50,
                                  .tabPillFullSlot = true,
@@ -42,15 +42,15 @@ constexpr ThemeMetrics values = {.batteryWidth = 15,
                                  .scrollBarRightOffset = 5,
                                  // Tall enough that the home band's centered book title clears the
                                  // battery strip above and keeps padding below.
-                                 .homeTopPadding = 64,
-                                 // Smaller cover tile so the home menu sits higher (fits 5 items
-                                 // without overlap); shrunk by the homeTopPadding growth above so
-                                 // the menu keeps its position.
-                                 .homeCoverHeight = 300,
-                                 .homeCoverTileHeight = 341,
+                                 .homeTopPadding = 56,
+                                 // Sized so all 8 RoundedRaff Home items (Continue Reading +
+                                 // Library + Open Library + Browse + OPDS + Transfer + Settings + TTC)
+                                 // fit on one screen with zero pagination.
+                                 .homeCoverHeight = 236,
+                                 .homeCoverTileHeight = 264,
                                  .homeRecentBooksCount = 1,
                                  .homeContinueReadingInMenu = true,
-                                 .homeMenuTopOffset = 20,
+                                 .homeMenuTopOffset = 10,
                                  .buttonHintsHeight = 40,
                                  .sideButtonHintsWidth = 30,
                                  .progressBarHeight = 16,
