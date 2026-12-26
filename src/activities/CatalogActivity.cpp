@@ -197,9 +197,10 @@ bool CatalogActivity::handleCustomInput() {
   if (state == State::ERROR) {
     // Back first: a header back tap is also a screen tap, which means Retry here.
     int x = 0, y = 0;
-    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+    if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+      mappedInput.suppressNextRelease(MappedInputManager::Button::Back);
       onBackButton();
-    } else if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) || mappedInput.wasScreenTapped(x, y)) {
+    } else if (mappedInput.wasPressed(MappedInputManager::Button::Confirm) || mappedInput.wasScreenTapped(x, y)) {
       if (wifiConnected())
         retryBrowse();
       else
@@ -208,7 +209,10 @@ bool CatalogActivity::handleCustomInput() {
     return true;
   }
   if (state == State::CHECK_WIFI || state == State::LOADING) {
-    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) onBackButton();
+    if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+      mappedInput.suppressNextRelease(MappedInputManager::Button::Back);
+      onBackButton();
+    }
     return true;
   }
   // Previous on a searchable list's top row opens search on release. Lists
@@ -265,7 +269,7 @@ void CatalogActivity::onDownloadProgress(const size_t downloaded, const size_t t
       now - lastProgressUpdateMs >= 1000) {
     lastRenderedPercent = percent;
     lastProgressUpdateMs = now;
-    requestUpdate(false);
+    requestUpdate(true);
   }
 }
 

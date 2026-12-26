@@ -1168,12 +1168,11 @@ void loop() {
     powerManager.setPowerSaving(false);  // Make sure we're at full performance when skipLoopDelay is requested
     yield();                             // Give FreeRTOS a chance to run tasks, but return immediately
   } else {
-    if (gpio.rawInputActive()) {
-      // Button contact closed while waking from 10 MHz idle sleep: ramp back to
-      // 160 MHz immediately and use the short 4 ms debounce poll instead of
-      // re-entering the 10 ms idle slice.
+    if (gpio.isDebouncePending()) {
+      // An unconfirmed button edge is in progress: poll at 1 ms so the 4 ms
+      // debounce resolves deterministically in ~4-5 ms instead of 4-9 ms.
       powerManager.setPowerSaving(false);
-      delay(4);
+      delay(1);
     } else if (millis() - lastActivityTime >= HalPowerManager::IDLE_POWER_SAVING_MS && !pageturner::holdsCpu.load()) {
       // If we've been inactive for a while, increase the delay to save power
       powerManager.setPowerSaving(true);  // Lower CPU frequency after extended inactivity

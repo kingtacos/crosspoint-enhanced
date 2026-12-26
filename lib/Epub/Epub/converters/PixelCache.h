@@ -125,10 +125,18 @@ struct PixelCache {
     if (newTopRow <= bandStart) return true;
     if (newTopRow > height) newTopRow = height;
 
-    for (int r = bandStart; r < newTopRow; ++r) {
-      const int idx = r - bandStart;
-      const uint8_t* rowPtr = (idx < bandRows) ? (buffer + (size_t)idx * bytesPerRow) : zeroRow;
-      if (file.write(rowPtr, (size_t)bytesPerRow) != (size_t)bytesPerRow) {
+    const int totalToFlush = newTopRow - bandStart;
+    const int inBand = (totalToFlush < bandRows) ? totalToFlush : bandRows;
+    if (inBand > 0) {
+      const size_t chunkBytes = static_cast<size_t>(inBand) * static_cast<size_t>(bytesPerRow);
+      if (file.write(buffer, chunkBytes) != chunkBytes) {
+        LOG_ERR("IMG", "Cache write error at row %d", bandStart);
+        ok = false;
+        return false;
+      }
+    }
+    for (int r = bandStart + inBand; r < newTopRow; ++r) {
+      if (file.write(zeroRow, static_cast<size_t>(bytesPerRow)) != static_cast<size_t>(bytesPerRow)) {
         LOG_ERR("IMG", "Cache write error at row %d", r);
         ok = false;
         return false;
@@ -136,7 +144,7 @@ struct PixelCache {
     }
     flushedRows = newTopRow;
     bandStart = newTopRow;
-    memset(buffer, 0, (size_t)bandRows * bytesPerRow);  // fresh band (gaps stay black)
+    memset(buffer, 0, static_cast<size_t>(bandRows) * static_cast<size_t>(bytesPerRow));  // fresh band (gaps stay black)
     return true;
   }
 
@@ -147,13 +155,27 @@ struct PixelCache {
       abort();
       return false;
     }
-    for (int r = flushedRows; r < height; ++r) {
-      const int idx = r - bandStart;
-      const uint8_t* rowPtr = (idx >= 0 && idx < bandRows) ? (buffer + (size_t)idx * bytesPerRow) : zeroRow;
-      if (file.write(rowPtr, (size_t)bytesPerRow) != (size_t)bytesPerRow) {
-        LOG_ERR("IMG", "Cache write error at row %d", r);
-        abort();
-        return false;
+    if (flushedRows < height) {
+      const int startIdx = flushedRows - bandStart;
+      if (startIdx >= 0 && startIdx < bandRows) {
+        const int avail = bandRows - startIdx;
+        const int remain = height - flushedRows;
+        const int inBand = (remain < avail) ? remain : avail;
+        const size_t chunkBytes = static_cast<size_t>(inBand) * static_cast<size_t>(bytesPerRow);
+        if (file.write(buffer + static_cast<size_t>(startIdx) * static_cast<size_t>(bytesPerRow), chunkBytes) !=
+            chunkBytes) {
+          LOG_ERR("IMG", "Cache write error at row %d", flushedRows);
+          abort();
+          return false;
+        }
+        flushedRows += inBand;
+      }
+      for (int r = flushedRows; r < height; ++r) {
+        if (file.write(zeroRow, static_cast<size_t>(bytesPerRow)) != static_cast<size_t>(bytesPerRow)) {
+          LOG_ERR("IMG", "Cache write error at row %d", r);
+          abort();
+          return false;
+        }
       }
     }
     if (!file.close()) {

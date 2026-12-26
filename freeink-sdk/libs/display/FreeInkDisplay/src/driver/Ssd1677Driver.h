@@ -100,6 +100,9 @@ class Ssd1677Driver : public PanelDriver {
   // sleeps out the remainder on the BUSY completion edge. No post-waveform
   // host-frame work on X4 (RED handling is inside displayImpl's async path).
   bool displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
+  bool displayStartSynced(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
+  bool displayWindowStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y, uint16_t w,
+                          uint16_t h, bool turnOff) override;
   void displayFinish(EpdBus& bus, const uint8_t* fb) override;
   bool supportsAsyncDisplay() const override { return true; }
   void displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y, uint16_t w,
@@ -130,6 +133,11 @@ class Ssd1677Driver : public PanelDriver {
 
  private:
   bool _pendingFrameSync = false;
+  bool _pendingWindowSync = false;
+  uint16_t _pendingWinX = 0;
+  uint16_t _pendingWinY = 0;
+  uint16_t _pendingWinW = 0;
+  uint16_t _pendingWinH = 0;
   bool _needsGrayClear = false;
   bool _absoluteInput = false;
   void writeGrayRam(EpdBus& bus, uint8_t command, const uint8_t* data, uint16_t len);
@@ -143,7 +151,8 @@ class Ssd1677Driver : public PanelDriver {
   // Documented SSD1677 analog/oscillator shutdown. Used after a 0xFC update
   // when turnOff was requested and by deepSleep().
   void powerOffController(EpdBus& bus, uint16_t settleMs = 200);
-  void displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff, bool async);
+  void displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff, bool async,
+                   bool syncAfter = false);
 
   const Ssd1677Config& _cfg;
 
@@ -160,6 +169,8 @@ class Ssd1677Driver : public PanelDriver {
   bool _isScreenOn = false;
   bool _inGrayscaleMode = false;
   bool _customLutActive = false;
+  uint32_t _lastRefreshStartMs = 0;
+  bool _timingFastRefresh = false;
   // Async 0xFC updates cannot issue the separate power-off activation until the
   // display waveform completes; displayFinish() consumes this flag.
   bool _pendingPowerOff = false;
@@ -177,6 +188,16 @@ PanelDriver& ssd1677Driver();
 // (crisp anti-ghosting page turns), false selects fastLut (snappy UI/menus).
 void setX4ReaderMode(bool reading);
 bool isX4ReaderMode();
+uint32_t lastSsd1677FastRefreshMs();
+
+struct Ssd1677Diagnostics {
+  bool valid = false;
+  int8_t tempC = 0;
+  uint8_t tempFrac = 0;   // 1/16 °C
+  uint8_t otpVcom = 0;    // CMD 0x2D byte 1 before sensing
+  uint8_t sensedVcom = 0; // CMD 0x2D byte 1 after CMD 0x28 Auto-VCOM sense
+};
+Ssd1677Diagnostics readSsd1677Diagnostics(bool runAutoVcom = false);
 
 #if FREEINK_DEVICE_PICCO
 // Onyx Picco panel probe (cached): reads the panel ID over the display pins

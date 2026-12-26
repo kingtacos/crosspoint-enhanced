@@ -262,11 +262,11 @@ class GfxRendererTarget final : public DrawTarget {
       }
     }
 
-    const auto drawAligned = [&](const char* textLine, const int y) {
+    const auto drawAligned = [&](const char* textLine, const int y, const int preMeasuredW = -1) {
       int x = rect.x;
       int drawY = y;
       if (style.align != TextAlign::Left) {
-        const int textW = renderer.getTextWidth(fontId, textLine, epdStyle);
+        const int textW = preMeasuredW >= 0 ? preMeasuredW : renderer.getTextWidth(fontId, textLine, epdStyle);
         x = style.align == TextAlign::Center ? rect.x + (rect.width - textW) / 2 : rect.x + rect.width - textW;
         if (x < rect.x) x = rect.x;
       }
@@ -303,8 +303,9 @@ class GfxRendererTarget final : public DrawTarget {
     // re-measures made every wrapped-capable label pay for wrapping it never
     // needed). Matters on e-paper list screens that rebuild every row per
     // repaint.
-    if (renderer.getTextWidth(fontId, text, epdStyle) <= rect.width) {
-      drawAligned(text, rect.y + std::max(0, (rect.height - lh) / 2));
+    const int measuredW = renderer.getTextWidth(fontId, text, epdStyle);
+    if (measuredW <= rect.width) {
+      drawAligned(text, rect.y + std::max(0, (rect.height - lh) / 2), measuredW);
       return;
     }
 

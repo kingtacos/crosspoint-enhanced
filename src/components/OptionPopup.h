@@ -3,7 +3,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <functional>
+#include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -83,8 +86,10 @@ class OptionPopup {
         const freeink::ui::ActionEvent event = interactions.routePublished(snap);
         if (event && event.action == ACTION_OPTION) {
           // Tap released on an option: select it, fire, dismiss.
+          // Discard saved backdrop on render thread because callback may change underlying screen text.
           selectedIndex = event.value;
           active = false;
+          backdropCmd.store(BACKDROP_DISCARD, std::memory_order_release);
           if (onSelectCallback) onSelectCallback(selectedIndex);
           haptic_feedback::touchAction();
           requestUpdate();
@@ -95,9 +100,9 @@ class OptionPopup {
           return true;
         }
         if (snap.touchReleased && snap.touchX >= 0) {
-          // Tap released outside the dialog: dismiss without firing. Swipe-end
-          // releases arrive with -1,-1 coords and fall through (no dismiss).
+          // Tap released outside the dialog: dismiss without firing.
           active = false;
+          backdropCmd.store(BACKDROP_RESTORE, std::memory_order_release);
           haptic_feedback::touchAction();
           requestUpdate();
           return true;
@@ -138,11 +143,13 @@ class OptionPopup {
       return true;
     } else if (confirm) {
       active = false;
+      backdropCmd.store(BACKDROP_DISCARD, std::memory_order_release);
       if (onSelectCallback) onSelectCallback(selectedIndex);
       requestUpdate();
       return true;
     } else if (back) {
       active = false;
+      backdropCmd.store(BACKDROP_RESTORE, std::memory_order_release);
       requestUpdate();
       return true;
     }
@@ -150,19 +157,92 @@ class OptionPopup {
   }
 
   bool processRender(GfxRenderer& renderer, const MappedInputManager& input) const {
-    if (!active) return false;
+    if (!active) {
+      const uint8_t cmd = backdropCmd.exchange(BACKDROP_NONE, std::memory_order_acq_rel);
+      if (cmd == BACKDROP_DISCARD) {
+        clearSavedBackdrop();
+        return false;
+      }
+      if (cmd != BACKDROP_RESTORE) return false;
+      // Only restore if we have the backdrop AND either hints didn't change or we saved hints cleanly.
+      const bool canRestoreHints = !savedHintsChanged || (savedHints && savedHintsSize > 0 &&
+                                                          savedHintsRect.width > 0 && savedHintsRect.height > 0);
+      if (canRestoreHints && savedBackdrop && savedBackdropSize > 0 && savedRect.width > 0 && savedRect.height > 0) {
+        renderer.copyBufferToRegion(savedRect.x, savedRect.y, savedRect.width, savedRect.height, savedBackdrop.get(),
+                                    savedBackdropSize);
+        const bool restoredHints = savedHintsChanged && savedHints && savedHintsSize > 0;
+        if (restoredHints) {
+          renderer.copyBufferToRegion(savedHintsRect.x, savedHintsRect.y, savedHintsRect.width, savedHintsRect.height,
+                                      savedHints.get(), savedHintsSize);
+        }
+        const freeink::ui::Rect dirty = savedRect;
+        clearSavedBackdrop();
+        if (restoredHints) {
+          renderer.displayBufferAsyncSynced();
+        } else {
+          renderer.displayWindowAsync(dirty.x, dirty.y, dirty.width, dirty.height);
+        }
+        return true;
+      }
+      clearSavedBackdrop();
+      return false;
+    }
+    if (backdropCmd.exchange(BACKDROP_NONE, std::memory_order_acq_rel) == BACKDROP_DISCARD) {
+      clearSavedBackdrop();
+    }
     if (firstDraw) {
+      clearSavedBackdrop();
+      const bool canUseBackdrop = (renderer.getOrientation() == GfxRenderer::Orientation::Portrait);
+      const auto& metrics = UITheme::getInstance().getMetrics();
+      const int hintsH = metrics.buttonHintsHeight;
+      const int screenW = renderer.getScreenWidth();
+      const int screenH = renderer.getScreenHeight();
+      savedHintsChanged = false;
+      if (canUseBackdrop && hintsH > 0 && hintsH < screenH) {
+        savedHintsRect = freeink::ui::Rect{0, static_cast<int16_t>(screenH - hintsH), static_cast<int16_t>(screenW),
+                                           static_cast<int16_t>(hintsH)};
+        const size_t hBytes =
+            renderer.getRegionByteSize(savedHintsRect.x, savedHintsRect.y, savedHintsRect.width, savedHintsRect.height);
+        if (hBytes > 0 && hBytes <= 8192) {
+          savedHints.reset(new (std::nothrow) uint8_t[hBytes]);
+          if (savedHints && renderer.copyRegionToBuffer(savedHintsRect.x, savedHintsRect.y, savedHintsRect.width,
+                                                        savedHintsRect.height, savedHints.get(), hBytes)) {
+            savedHintsSize = hBytes;
+          } else {
+            savedHints.reset();
+          }
+        }
+      }
       const auto popupLabels = input.mapLabels(tr(STR_BACK), tr(STR_SELECT), tr(STR_DIR_UP), tr(STR_DIR_DOWN));
       GUI.drawButtonHints(renderer, popupLabels.btn1, popupLabels.btn2, popupLabels.btn3, popupLabels.btn4);
+      if (canUseBackdrop && savedHints && savedHintsSize > 0) {
+        std::unique_ptr<uint8_t[]> afterHints(new (std::nothrow) uint8_t[savedHintsSize]);
+        if (afterHints && renderer.copyRegionToBuffer(savedHintsRect.x, savedHintsRect.y, savedHintsRect.width,
+                                                      savedHintsRect.height, afterHints.get(), savedHintsSize)) {
+          savedHintsChanged = (std::memcmp(savedHints.get(), afterHints.get(), savedHintsSize) != 0);
+        } else {
+          savedHintsChanged = true;
+        }
+        if (!savedHintsChanged) {
+          savedHints.reset();
+          savedHintsSize = 0;
+        }
+      } else {
+        savedHintsChanged = true;
+      }
       render(renderer);
-      renderer.displayBuffer();
+      if (canUseBackdrop && !savedHintsChanged && savedRect.width > 0 && savedRect.height > 0) {
+        renderer.displayWindowAsync(savedRect.x, savedRect.y, savedRect.width, savedRect.height);
+      } else {
+        renderer.displayBufferAsyncSynced();
+      }
       firstDraw = false;
     } else {
       render(renderer);
       if (lastDialogRect.width > 0 && lastDialogRect.height > 0) {
-        renderer.displayWindow(lastDialogRect.x, lastDialogRect.y, lastDialogRect.width, lastDialogRect.height);
+        renderer.displayWindowAsync(lastDialogRect.x, lastDialogRect.y, lastDialogRect.width, lastDialogRect.height);
       } else {
-        renderer.displayBuffer();
+        renderer.displayBufferAsyncSynced();
       }
     }
     return true;
@@ -259,6 +339,29 @@ class OptionPopup {
     const fui::Rect dialogRect = fui::centeredRect(screen, fui::Size{width, height});
     lastDialogRect = dialogRect;
 
+    // On first draw in Portrait, snapshot the underlying framebuffer region so
+    // cancel/Back dismissal can restore it directly without a full-screen host redraw.
+    if (firstDraw && !savedBackdrop && renderer.getOrientation() == GfxRenderer::Orientation::Portrait) {
+      const int16_t sx = std::max<int16_t>(0, static_cast<int16_t>(dialogRect.x - 4));
+      const int16_t sy = std::max<int16_t>(0, static_cast<int16_t>(dialogRect.y - 4));
+      const int16_t sr = std::min<int16_t>(screen.width, static_cast<int16_t>(dialogRect.right() + 4));
+      const int16_t sb = std::min<int16_t>(screen.height, static_cast<int16_t>(dialogRect.bottom() + 4));
+      savedRect = fui::Rect{sx, sy, static_cast<int16_t>(std::max(0, sr - sx)),
+                            static_cast<int16_t>(std::max(0, sb - sy))};
+      const size_t bytes = renderer.getRegionByteSize(savedRect.x, savedRect.y, savedRect.width, savedRect.height);
+      if (bytes > 0 && bytes <= 24576) {
+        savedBackdrop.reset(new (std::nothrow) uint8_t[bytes]);
+        if (savedBackdrop &&
+            renderer.copyRegionToBuffer(savedRect.x, savedRect.y, savedRect.width, savedRect.height,
+                                        savedBackdrop.get(), bytes)) {
+          savedBackdropSize = bytes;
+        } else {
+          savedBackdrop.reset();
+          savedBackdropSize = 0;
+        }
+      }
+    }
+
     // Chrome guard first, options after: route() scans newest-first, so the
     // option buttons win inside the dialog and the guard absorbs the rest.
     frame.hit(dialogRect, ACTION_CHROME, 0, fui::InputTouch);
@@ -276,10 +379,25 @@ class OptionPopup {
   void dismiss() {
     active = false;
     firstDraw = true;
+    backdropCmd.store(BACKDROP_DISCARD, std::memory_order_release);
     onSelectCallback = nullptr;
   }
 
  private:
+  static constexpr uint8_t BACKDROP_NONE = 0;
+  static constexpr uint8_t BACKDROP_RESTORE = 1;
+  static constexpr uint8_t BACKDROP_DISCARD = 2;
+
+  // Render-thread only! Main thread communicates via atomic backdropCmd.
+  void clearSavedBackdrop() const {
+    savedBackdrop.reset();
+    savedBackdropSize = 0;
+    savedRect = {};
+    savedHints.reset();
+    savedHintsSize = 0;
+    savedHintsRect = {};
+    savedHintsChanged = false;
+  }
   // The dialog has no scrolling, so options past MAX_OPTIONS would render off
   // screen anyway; a fixed cap keeps the DialogOption array on the stack and
   // the interaction table small. +1 slot for the chrome guard rect.
@@ -296,6 +414,7 @@ class OptionPopup {
     uiReady = false;
     firstDraw = true;
     lastDialogRect = {};
+    backdropCmd.store(BACKDROP_DISCARD, std::memory_order_release);
     active = count > 0;
   }
 
@@ -312,4 +431,13 @@ class OptionPopup {
   mutable std::atomic<bool> uiReady{false};
   mutable freeink::ui::Rect lastDialogRect{};
   mutable bool firstDraw = true;
+  mutable std::atomic<uint8_t> backdropCmd{BACKDROP_NONE};
+  // Exclusively owned by the render task (allocated/read/freed only in processRender/render).
+  mutable freeink::ui::Rect savedRect{};
+  mutable std::unique_ptr<uint8_t[]> savedBackdrop;
+  mutable size_t savedBackdropSize = 0;
+  mutable freeink::ui::Rect savedHintsRect{};
+  mutable std::unique_ptr<uint8_t[]> savedHints;
+  mutable size_t savedHintsSize = 0;
+  mutable bool savedHintsChanged = false;
 };

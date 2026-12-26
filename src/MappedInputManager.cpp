@@ -428,6 +428,17 @@ void MappedInputManager::suppressNextRelease(const Button button) const {
   suppressedReleaseButtons |= 1u << static_cast<uint8_t>(button);
 }
 
+void MappedInputManager::suppressHeldReleases() const {
+  for (uint8_t value = 0; value <= static_cast<uint8_t>(Button::ScreenDown); ++value) {
+    const auto btn = static_cast<Button>(value);
+    if (isPressed(btn)) {
+      const uint16_t bit = 1u << value;
+      suppressedReleaseButtons |= bit;
+      longPressFiredButtons |= bit;
+    }
+  }
+}
+
 bool MappedInputManager::consumeSuppressedRelease() const {
   uint16_t released = 0;
   for (uint8_t value = 0; value <= static_cast<uint8_t>(Button::ScreenDown); ++value) {

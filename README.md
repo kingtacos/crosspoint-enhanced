@@ -1,300 +1,87 @@
-# CrossPoint Reader
+# CrossPoint Enhanced (Xteink X4)
 
-[![Fund contributors](https://img.shields.io/badge/%F0%9F%91%91_Fund_contributors-royalty.dev-BB953A?style=for-the-badge&labelColor=1a1a1a)](https://app.royalty.dev/crosspoint-reader/crosspoint-reader)
+A heavily tuned custom fork of [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader) for the **Xteink X4** E-Ink e-reader (ESP32-C3, 320 KB RAM, 4.26" SSD1677 display).
 
-CrossPoint is open-source e-reader firmware - community-built, fully hackable, free forever. It's maintained by a growing community of developers and readers who believe your device should do what you want - not what a manufacturer decided for you.
-
-### Now running on:
-
-- **ESP32C3-based** Xteink X4 and X3.
-- **ESP32S3-based** Xteink X4Pro and X4Classic, Seeed reTerminal Sticky, M5PaperMono, Metalio E-Ink 4, EEGOREAD A4 and Boox Picco.
-
-Check [our Devices page](https://crosspointreader.com/devices) for the full list.
-
-![CrossPoint Reader running on Xteink device](./docs/images/cover.jpg)
-
-> If you're planning to buy an Xteink device, consider purchasing an **X3/X4 Developer Edition** through https://crosspointreader.com. CrossPoint receives a small share of each sale, helping fund development costs.
-
-## What can CrossPoint do?
-
-- **Reader engine**: EPUB 2/3 rendering with embedded-style option, image handling, hyphenation, kerning, adaptive table layouts, native CJK ruby annotations, chapter navigation, footnotes, bookmarks, dictionary lookups ([StarDict](docs/dictionary.md)), go-to-percent, auto page turn, orientation control, focus reading, KOReader progress sync and more.
-
-- **Various formats**: native handling for `.epub`, `.xtc/.xtch`, `.txt`, and `.bmp`.
-
-- **Touch reading**: follow EPUB links and look up words in the dictionary on touch-enabled devices.
-
-- **Highlights and clippings**: highlight text in EPUBs and save excerpts as clippings. Use the reader menu on button devices, or hold a word and drag the selection handles on touch devices. Look up selected words or phrases in the dictionary. Enable Sync Clippings to sync saved excerpts through a compatible CrossPoint Sync server. See [Clippings and Highlights](USER_GUIDE.md#53-clippings-and-highlights).
-
-- **Screenshots.**
-
-- **Custom fonts**: install your favorite fonts on the SD card.
-
-- **Tilt page turn (X3 and Sticky)**.
-
-- **Bluetooth page turners**: pair a remote under Settings → Connectivity → Bluetooth Page Turner. Map short and long presses to page turns, chapter navigation, the reader menu, or clipping selection.
-
-- **USB Drive mode (X4Pro)**: access the SD card as USB mass storage.
-
-- **Library workflow**: indexed title/author search, recently-added and alphabetical views, multilingual grouping, folder browser, recent books, and SD-cache management.
-
-- **Wireless workflows**:
-  
-  - File transfer web UI
-  - EPUB Optimizer
-  - Web settings UI/API (edit many device settings from browser)
-  - WebSocket fast uploads
-  - WebDAV handler
-  - AP mode (hotspot) and STA mode (join existing Wi-Fi), both with QR helpers
-  - Calibre wireless connect flow
-  - OPDS browser with saved servers (up to 8), search, pagination, and direct download
-  - OTA update checks and installs from GitHub releases
-
-- **Customization**: night mode, multiple themes (Classic, Lyra, Lyra Extended, RoundedRaff), sleep screen modes including transparent overlays, front/side button remapping, status bar controls, power-button behavior, refresh cadence, and more.
-
-- **Localization**: 34 UI languages and counting, including CJK font fallback and RTL support.
-
-- **SD card plugins**: install plugins for book catalogs, downloads, and tools in the device's web interface. Enable Plugins under Settings → Connectivity to show them on Home. On-device plugins use existing firmware screens and operations. JavaScript runs in a browser on your phone or computer, and its page must stay open while it works. Plugins follow [CrossPoint's reading-focused scope](SCOPE.md#out-of-scope). See the [plugin guide](docs/sd-plugins.md).
-
-### Coming soon:
-
-- More themes.
-
-- Much more! stay tuned.
+This build focuses on making a tiny, low-power E-Ink reader feel **twice as fast**, render **dramatically sharper illustrations and covers**, and **find & download books directly over Wi-Fi** without needing a computer or companion server.
 
 ---
 
-## USB-locked devices (Xteink Unlocker)
+## Feature Highlights
 
-Some Xteink units purchased from third-party stores (e.g. AliExpress) ship with USB flashing locked from the factory.
-If your device is locked, you will need to use the **Xteink Unlocker** tool available at
-https://crosspointreader.com/#unlock-tool before you can flash CrossPoint.
+### 1. Standalone Open Library Browser & Direct EPUB Downloads (No PC Required)
+Search and download books directly on your e-reader over Wi-Fi:
+- **Search & curated shelves:** Browse Trending Today, Trending This Week, Fiction, Sci-Fi & Fantasy, Non-fiction, History, and Mystery & Thriller, plus saved recent searches and "More by Author".
+- **English-edition smart matching:** Automatically filters for English editions and swaps non-Latin work titles (for example, displaying *Strange Pictures* instead of `□□□` tofu boxes for translated Japanese titles) so both browsing and downloads work cleanly.
+- **Fast local library detection:** Instantly badges books already on your SD card and opens them directly.
+- **Direct streaming downloads:** Built-in mirror discovery, automatic mirror failover, subtitle fallback, and live download progress straight to your SD card.
 
-**You do not need this tool if you bought your device directly from xteink.com.** Those units are not locked.
+### 2. Faster Wi-Fi & Book Downloads
+ESP32-C3 defaults throttle Wi-Fi throughput to save RAM. This build tunes the networking stack for much faster browsing and EPUB downloads without running out of memory:
+- **Tuned Wi-Fi & TCP stack:** Raised the TCP receive window to **24 KB**, doubled Wi-Fi receive buffers (`4/12 → 8/24`), increased Wi-Fi packet aggregation (`BA_WIN=16`), enabled `TCP_NODELAY`, and removed an artificial **2 ms per-read stall** in the HTTP client.
+- **Streaming gzip & keep-alive:** Open Library searches and shelves use HTTP keep-alive and **on-the-fly streaming gzip decompression**, cutting payload sizes and avoiding repeated handshakes.
+- **32 KB buffered SD writes:** Downloaded EPUBs write to the SD card in large **32 KB** chunks instead of tiny per-packet writes, keeping downloads smooth alongside a live progress bar.
 
-**Not sure if your device is locked?** Power it on, connect the USB-C cable, and try flashing via the web flasher first (see
-[Install firmware](#install-firmware) below). If the browser's serial device picker does not show your device, try a different
-USB port or browser before assuming the device is locked. Only reach for the unlocker if the device still doesn't appear.
+### 3. 2× Faster E-Ink UI (`207 ms` Custom Waveform)
+The X4's factory fast-refresh waveform is locked to **416 ms** at all temperatures. This build introduces a custom-tuned UI waveform and non-blocking display pipeline:
+- **Half the screen refresh time:** Menus, library lists, keyboard typing, and settings refresh in **207 ms** instead of **416 ms**, while book reading stays on the untouched factory waveform + 4-level grayscale for maximum contrast.
+- **Snappy controls & partial repaints:** Non-blocking refreshes, deterministic 4–5 ms button debounce, faster key repeat (**~4.5 Hz** vs 2 Hz), and dirty-only 2-row menu updates cut software + SPI overhead down to **8–17 ms**.
+- **Built-in UI Waveform Lab:** Tune refresh speed, voltage, frame count, and VCOM live on the device under **Settings → Display → UI Waveform Lab**, complete with a ghosting test and live millisecond timer.
 
-> ### ⚠️ WARNING: READ THIS BEFORE USING THE UNLOCKER ⚠️
-> 
-> **The only officially supported firmwares in the unlock tool are CrossPoint and CrossInk.**
-> 
-> Flashing any other firmware on a USB-locked device may **permanently brick the device** or leave it **permanently
-> stuck on that firmware with no recovery path**. Once USB flashing is re-locked, your only way back is via OTA, and if
-> the firmware you flashed doesn't support OTA, **there is no way out**.
+### 4. Full-Resolution Image & Progressive JPEG Pipeline
+Fixes the two biggest E-Ink image headaches — blurry progressive JPEGs and noisy, muddy downscaling — across **every** image type on the device:
+- **Full-resolution Progressive JPEGs:** Standard embedded decoders drop progressive JPEGs (common in illustrated novels and manga) to 1/8th resolution. A custom streaming luma-only decoder decodes them at **full native resolution** inside ~19–39 KB of RAM — matching `libjpeg` bit-for-bit (`MAE = 0.000`) on tested book illustrations.
+- **Unified crisp rendering everywhere:** In-book JPEGs/PNGs/GIFs, sleep-screen book covers, home-screen thumbnails, and custom wallpapers all share the same pipeline: exact fractional area-averaging downscale, subtle edge sharpening, background de-speckling (clean white paper, crisp black ink), and serpentine Sierra-2-4A dithering (plus 16×16 blue noise in 1-bit mode).
+- **16× fewer SD writes & 6–8× faster processing:** Eliminated SD cache thrashing during first-time image decode and rewrote the hot resampling/dithering loop in pure 32-bit integer math.
 
-## Install firmware
+### 5. Faster Page Turns, Typography & Reader Polish
+- **No more 2-second stalls after illustrations:** Flipping from an illustrated page back to text drops from **~2.0 seconds** to **~645 ms** (**3.2× faster**), while image pages automatically get a clean 4-level grayscale refresh with zero ghosting.
+- **Background pre-rendering:** Pre-renders the next page and pre-indexes the next chapter while you read so page turns feel immediate.
+- **Book-grade typography:** Knuth-Plass line justification, hyphenation with ladder penalties, optical hanging punctuation, and KFX-style micro-typography.
+- **Always-visible reading-time ETA:** Long chapter titles in the status bar truncate cleanly (`Very Long Chapter... · ~12m`) so your estimated time remaining never gets cut off.
+- **Manual full-refresh shortcut:** Hold **Select** (~400 ms) on any page to trigger a clean full-screen refresh on demand.
 
-### Web installer (recommended)
-
-1. Connect your device to your computer via USB-C and wake/unlock the device
-2. Go to https://crosspointreader.com/#flash-tools, select your device (X3, X4, Xteink X4Pro, Seeed reTerminal Sticky, or M5PaperMono), and choose an official CrossPoint release.
-
-### Web installer (specific version)
-
-1. Connect your device to your computer via USB-C and wake/unlock the device
-2. Download the firmware file for your device from [Releases](https://github.com/crosspoint-reader/crosspoint-reader/releases), or compile yourself.
-3. Go to https://crosspointreader.com/#flash-tools, select your device, click "Custom .bin" and upload the firmware file.
-
-### Revert to Official Firmware
-
-To revert to the official firmware, you can also flash the latest official firmware using https://crosspointreader.com/#flash-tools.
-
-### Command line
-
-1. Install [`esptool`](https://github.com/espressif/esptool):
-
-```bash
-pip install esptool
-```
-
-2. Download the firmware file for your device from the [releases page](https://github.com/crosspoint-reader/crosspoint-reader/releases).
-3. Connect your device via USB-C.
-4. Find the device port. On Linux, run `dmesg` after connecting. On macOS:
-
-```bash
-log stream --predicate 'subsystem == "com.apple.iokit"' --info
-```
-
-5. Flash an X3 or X4:
-
-```bash
-esptool.py --chip esp32c3 --port /dev/ttyACM0 --baud 921600 write_flash 0x10000 /path/to/firmware.bin
-```
-
-   Flash an Xteink X4Pro, Seeed reTerminal Sticky, or M5PaperMono:
-
-```bash
-esptool.py --chip esp32s3 --port /dev/ttyACM0 --baud 921600 write_flash 0x10000 /path/to/firmware.bin
-```
-
-### Manual
-
-See [Development quick start](#development-quick-start) below.
+### 6. Smart Predictive Keyboard ("Magnetic Cursor")
+Typing on a 4-button e-reader is much faster with built-in word prediction:
+- **Magnetic Cursor:** Uses a 3-tier word-prefix dictionary and 96 trigrams to nudge cursor movement toward the most likely next letter, Space, or OK.
+- **Hold shortcuts:** Hold Left/Right to jump rows Up/Down without extra taps.
 
 ---
 
-## Custom SD-card fonts
+## Benchmarks
 
-On devices with external RAM enabled in CrossPoint, copy `.ttf`, `.otf`, or `.ttc` files to the SD card and select them as reader fonts. Put one file in `/fonts/` or `/.fonts/`, or put one family's files in a subfolder. See the [SD card font guide](./docs/sd-card-fonts.md) for the folder layout and styles.
+All numbers below were measured directly on Xteink X4 hardware (ESP32-C3 @ 160 MHz, 320 KB RAM) or verified against `libjpeg` on macOS:
 
-On other devices, convert the font to `.cpfont` first. `.cpfont` files also work on devices with external RAM enabled and have better performance. No firmware reflash is needed to add fonts.
-
-To make `.cpfont` files:
-
-1. Go to https://crosspointreader.com/fonts and open the "SD-card font builder" form.
-2. Upload up to four styles (regular, bold, italic, bold-italic), set the family name, point sizes, and Unicode range.
-3. Download the generated `.cpfont` files.
-4. Copy them to your SD card under `/fonts/YourFont/` (or `/.fonts/YourFont/` to hide the folder).
-5. Select the font on the device from the font settings.
-
-Conversion runs the firmware repo's `lib/EpdFont/scripts/fontconvert_sdcard.py` script unmodified, so output matches a local host build.
-
----
-
-## Documentation
-
-- [User Guide](./USER_GUIDE.md)
-- [Web server usage](./docs/webserver.md)
-- [Web server endpoints](./docs/webserver-endpoints.md)
-- [Project scope](./SCOPE.md)
-- [Contributing docs](./docs/contributing/README.md)
-- [Touch and UI development](./docs/contributing/touch-and-ui.md) - how to build new screens on the FreeInkUI activity bases (UiListActivity and friends), plus build envs for the non-Xteink touch devices
+| Benchmark | Stock / Before | This Build | Improvement |
+|---|---|---|---|
+| **UI screen refresh** | `416 ms` | **`207 ms`** | **2.0× faster** (`-209 ms`) |
+| **UI software + SPI overhead** | Blocking redraw + `35 ms` sleep | **`8–17 ms`** | Instant input response |
+| **Button scroll repeat rate** | `2.0 Hz` (`500 ms`) | **`~4.5 Hz`** (`220 ms`) | **2.25× faster** scrolling |
+| **Normal text page turn** | `687 ms` | **`~645 ms`** | **`-43 ms`** (2-plane async gray) |
+| **Text page turn after an image** | `1,970–2,072 ms` | **`~645 ms`** | **3.2× faster** (`-1.38 s`) |
+| **Image resample & dither CPU time** | `~250–350 ms` | **`~40–50 ms`** | **6–8× faster** |
+| **SD card writes per cached image** | `380` writes (`2–6+ s` stall) | **`23`** burst writes | **~16× fewer** SD flushes |
+| **Progressive JPEG resolution** | `1/8` scale (blurry upscale) | **Full native resolution** | **64× more pixels** decoded |
+| **Progressive JPEG accuracy vs `libjpeg`** | Blurry 1/8 DC-only | **`MAE = 0.000`** (drawings) / **`0.005`** (cover) | Bit-for-bit on tested illustrations |
+| **Progressive JPEG memory footprint** | ~6+ MB (standard decoder) | **`19–39 KB` RAM**, **`<256 B` stack** | Runs smoothly on 320 KB ESP32-C3 |
+| **Unified cover/image pipeline RAM** | — | **`~6.5 KB`** (480 px width) | Shared across JPEG, PNG, GIF & BMP |
+| **Wi-Fi RX buffers & TCP window** | `4` static / `12` dynamic, default window, `2 ms` read stall | **`8` static / `24` dynamic, `24 KB` TCP window, `0 ms` stall** | Plus `32 KB` SD download buffer + streaming gzip |
+| **Firmware size (`default` build)** | — | **16.4% RAM** (`53.6 KB`) · **71.0% Flash** (`4.65 MB`) | Plenty of headroom |
 
 ---
 
-## Development quick start
-
-### Prerequisites
-
-- [pioarduino PlatformIO Core](https://github.com/pioarduino/platformio-core) or [VS Code + pioarduino IDE](https://github.com/pioarduino/pioarduino-vscode-ide)
-- Python 3.8+
-- `clang-format` 21
-- USB-C cable supporting data transfer
-
-### Setup
+## Building & Flashing (Xteink X4)
 
 ```bash
-git clone --recursive https://github.com/crosspoint-reader/crosspoint-reader
-cd crosspoint-reader
-
-# if cloned without --recursive:
-git submodule update --init --recursive
-```
-
-### Nix/NixOS
-
-Nix/NixOS users can enter the development shell with either `nix develop` (flakes) or `nix-shell`:
-
-```bash
-nix develop -f nix
-# or
-nix-shell nix
-```
-
-To flash a connected ESP32-C3 device, enable PlatformIO's udev rules in your NixOS configuration:
-
-```nix
-services.udev.packages = with pkgs; [ platformio-core.udev ];
-```
-
-After rebuilding the system configuration, reconnect the device or reload udev rules.
-
-### Build / flash / monitor
-
-```bash
-pio run --target upload
-```
-
-### Contributor pre-PR checks
-
-```bash
-./bin/clang-format-fix
-pio check -e default
 pio run -e default
+
+# Flash over USB-C (macOS example)
+PORT=$(ls /dev/cu.usbmodem* | head -n 1)
+python -m esptool --chip esp32c3 --port "$PORT" --baud 921600 \
+  --before default-reset --after hard-reset \
+  write-flash -z --flash-mode dio --flash-freq 80m --flash-size 16MB \
+  0x10000 .pio/build/default/firmware.bin
 ```
-
-### Debugging
-
-After flashing the new features, it’s recommended to capture detailed logs from the serial port.
-
-First, make sure all required Python packages are installed:
-
-```python
-python3 -m pip install pyserial colorama matplotlib
-```
-
-After that run the script:
-
-```sh
-# For Linux
-# This was tested on Debian and should work on most Linux systems.
-python3 scripts/debugging_monitor.py
-
-# For macOS
-python3 scripts/debugging_monitor.py /dev/cu.usbmodem2101
-```
-
-Minor adjustments may be required for Windows.
 
 ---
 
-## Internals
-
-CrossPoint Reader is pretty aggressive about caching data down to the SD card to minimise RAM usage. The ESP32-C3 only has ~380KB of usable RAM, so we have to be careful. A lot of the decisions made in the design of the firmware were based on this constraint.
-
-### Data caching
-
-The first time chapters of a book are loaded, they are cached to the SD card. Subsequent loads are served from the
-cache. This cache directory exists at `.crosspoint` on the SD card. The structure is as follows:
-
-```text
-.crosspoint/
-├── epub_<hash>/         # one directory per book, named by content hash
-│   ├── progress.bin     # reading position (chapter, page, etc.)
-│   ├── cover.bmp        # generated cover image
-│   ├── book.bin         # metadata: title, author, spine, TOC
-│   ├── css_rules.cache  # parsed CSS rule cache
-│   ├── img_*            # rendered image cache files
-│   └── sections/        # per-chapter layout cache
-│       ├── 0.bin
-│       ├── 1.bin
-│       └── ...
-├── settings.json        # device settings
-├── state.json           # resume/runtime state
-└── recent.json          # recent books list
-```
-
-Removing `/.crosspoint` clears all cached metadata and forces a full regeneration on next open. Book deletes, overwrites, and moves done through the firmware or web UI clear or re-key matching caches; manual SD-card edits may leave stale cache directories behind.
-
-For more details on the internal file structures, see the [file formats document](./docs/file-formats.md).
-
----
-
-## Contributing
-
-Contributions are welcome. If you're new to the codebase, start with the [contributing docs](./docs/contributing/README.md). For things to work on, check the [ideas discussion board](https://github.com/crosspoint-reader/crosspoint-reader/discussions/categories/ideas) — leave a comment before starting so we don't duplicate effort.
-
-Everyone here is a volunteer, so please be respectful and patient. For governance and community expectations, see [GOVERNANCE.md](./GOVERNANCE.md).
-
----
-
-## Community forks
-
-One of the best things about open source is that anyone can take the code in a different direction. If you need something outside CrossPoint's [scope](./SCOPE.md), check out the community forks:
-
-- [CrossInk](https://github.com/uxjulia/CrossInk) — UX focused with minimal reading stats and broader customizations for the reading experience.
-
-- [papyrix-reader](https://github.com/bigbag/papyrix-reader) — Adds FB2 and MD format support. Actively maintained with Arabic script support. Custom themes.
-
-- [inx](https://github.com/obijuankenobiii/inx) — Completely reimagines the user interface with tabbed navigation.
-
-- [Witch(hunt) Reader](https://github.com/jpirnay/witchhunt-reader) — More faithful CSS styling and background work for slightly snappier interaction. Weather information panel. Markdown support.
-
-**Note:** Many of these features will make their way into CrossPoint over time. Each project chooses its own priorities and tradeoffs.
-
-Want to build your own device? Be sure to check out the [Silkscreen](https://silkscreenreader.com) project or [OnePage Reader](https://github.com/MoveCall/onepage-reader).
-
----
-
-CrossPoint Reader is **not affiliated with Xteink or any device manufacturer**.
+Based on [CrossPoint Reader](https://github.com/crosspoint-reader/crosspoint-reader). See [USER_GUIDE.md](USER_GUIDE.md) for general CrossPoint usage and features.

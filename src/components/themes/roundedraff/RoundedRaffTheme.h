@@ -34,7 +34,7 @@ constexpr ThemeMetrics values = {.batteryWidth = 15,
                                  // can show one after all.
                                  .headerShowsClock = true,
                                  .menuRowHeight = 38,  // not authoritative: getMenuRowHeight() derives the drawn height
-                                 .menuSpacing = 4,
+                                 .menuSpacing = 6,
                                  .tabSpacing = 10,
                                  .tabBarHeight = 50,
                                  .tabPillFullSlot = true,

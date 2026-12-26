@@ -24,6 +24,11 @@ class CoverGridHomeUi final : public UiAppHost {
   void setSelection(int selection) { selected = selection; }
   void setDockOnlyPass(bool dockOnly) { dockOnlyPass = dockOnly; }
   int dockTopY() const { return lastDockTopY; }
+  // Fast border-only update when moving selection between cover tiles:
+  // erases the old selection ring/bar and draws the new one without clearing
+  // the screen or re-decoding any cover BMPs from SD. Returns true and sets
+  // dirtyOut when the fast path succeeded.
+  bool updateCoverSelectionOnly(int prevSel, int newSel, freeink::ui::Rect& dirtyOut);
   int selectedAction(const MappedInputManager& input);
   // Exact generation height, shared by every slot and recorded during draw.
   // Thumbs must be generated at the drawn size: rescaling a dithered 1-bit
@@ -64,6 +69,8 @@ class CoverGridHomeUi final : public UiAppHost {
   freeink::ui::BookCardProps card;
   freeink::ui::CoverGridProps grid;
   freeink::ui::Rect gridBounds{};
+  std::array<freeink::ui::Rect, MAX_BOOKS> coverRects{};
+  freeink::ui::Rect heroBarRect{};
   freeink::ui::TabBarProps tabs;
   std::array<freeink::ui::TabItem, 7> tabItems;
 };

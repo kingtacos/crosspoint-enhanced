@@ -279,15 +279,15 @@ void CoverGridHomeUi::drawCurrent(UiScreen& screen, fui::Rect rect, const int co
   };
   fui::bookCard(screen.frame(), rect, card);
 
+  const int16_t barH = card.coverSize.height;
+  heroBarRect =
+      fui::Rect{static_cast<int16_t>(rect.x - 5), static_cast<int16_t>(rect.y + (rect.height - barH) / 2), 3, barH};
   if (selected == 0 && !BoardConfig::hasTouch()) {
     // Button boards only: a vertical accent bar left of the card, cover-height
     // and vertically centered on it, marks the featured card as the button
     // cursor without framing the cover. Touch boards tap directly and need no
     // cursor on the hero card.
-    const int16_t barH = card.coverSize.height;
-    screen.target().fill(
-        fui::Rect{static_cast<int16_t>(rect.x - 5), static_cast<int16_t>(rect.y + (rect.height - barH) / 2), 3, barH},
-        fui::Paint::dither(fui::Color::LightGray));
+    screen.target().fill(heroBarRect, fui::Paint::dither(fui::Color::LightGray));
   }
 }
 
@@ -315,10 +315,10 @@ void CoverGridHomeUi::drawGrid(UiScreen& screen) {
   // Same thick cover ring as the featured card; the dithered Cell background
   // was easy to miss behind a dark cover.
   grid.selectionIndicator = fui::CoverGridSelectionIndicator::CoverFrame;
-  // Thick dithered ring sized for the small thumbs: 6px outside the cover,
-  // 2px over its edge.
+  // Thick dithered ring purely outside the cover (6px gap, 6px width) so
+  // erasing the ring on selection move never disturbs cover pixels.
   grid.selectedCoverFrameGap = 6;
-  grid.selectedCoverFrameWidth = 8;
+  grid.selectedCoverFrameWidth = 6;
   grid.cellStyles = card.styles;
   grid.labelHeight = 0;
   grid.labelGap = 0;
@@ -378,6 +378,7 @@ void CoverGridHomeUi::drawTabs(UiScreen& screen, fui::Rect rect) {
 }
 
 bool CoverGridHomeUi::paintFramedCover(fui::DrawTarget& target, fui::Rect rect, size_t index) {
+  if (index < coverRects.size()) coverRects[index] = rect;
   constexpr int16_t SHADOW_OFFSET = 2;
   const auto ink = fui::Paint::solid(fui::Color::Black);
   target.fill(fui::Rect{rect.right(), static_cast<int16_t>(rect.y + SHADOW_OFFSET), SHADOW_OFFSET, rect.height}, ink);
@@ -386,4 +387,65 @@ bool CoverGridHomeUi::paintFramedCover(fui::DrawTarget& target, fui::Rect rect, 
   // the art's left edge, so it stays aligned whatever each cover's margin is.
   const bool drawn = index < coverPaths.size() && coverCache.paint(rect, index, coverPaths[index]);
   return drawn;
+}
+
+bool CoverGridHomeUi::updateCoverSelectionOnly(const int prevSel, const int newSel, fui::Rect& dirtyOut) {
+  if (!books || BoardConfig::hasTouch()) return false;
+  const int count = std::min<int>(static_cast<int>(books->size()), static_cast<int>(coverRects.size()));
+  if (prevSel < 0 || prevSel >= count || newSel < 0 || newSel >= count || prevSel == newSel) return false;
+  if (prevSel == 0 && heroBarRect.empty()) return false;
+  if (newSel == 0 && heroBarRect.empty()) return false;
+  if (prevSel > 0 && coverRects[prevSel].empty()) return false;
+  if (newSel > 0 && coverRects[newSel].empty()) return false;
+
+  selected = newSel;
+  constexpr int16_t RING_GAP = 6;
+  constexpr int16_t SHADOW_OFFSET = 2;
+  fui::DrawTarget& target = uiTarget;
+
+  auto indicatorBounds = [&](int idx) -> fui::Rect {
+    if (idx == 0) return heroBarRect;
+    const fui::Rect& c = coverRects[idx];
+    return fui::Rect{static_cast<int16_t>(c.x - RING_GAP), static_cast<int16_t>(c.y - RING_GAP),
+                     static_cast<int16_t>(c.width + RING_GAP * 2), static_cast<int16_t>(c.height + RING_GAP * 2)};
+  };
+
+  auto drawOrEraseRing = [&](int idx, bool draw) {
+    if (idx == 0) {
+      if (draw) {
+        target.fill(heroBarRect, fui::Paint::dither(fui::Color::LightGray));
+      } else {
+        renderer.fillRect(heroBarRect.x, heroBarRect.y, heroBarRect.width, heroBarRect.height, false);
+      }
+      return;
+    }
+    const fui::Rect& c = coverRects[idx];
+    const fui::Rect outer = indicatorBounds(idx);
+    const fui::Paint paint = draw ? fui::Paint::dither(fui::Color::LightGray) : fui::Paint::solid(fui::Color::White);
+    // Top, bottom, left, right strips purely outside the cover rect.
+    target.fill(fui::Rect{outer.x, outer.y, outer.width, RING_GAP}, paint);
+    target.fill(fui::Rect{outer.x, c.bottom(), outer.width, RING_GAP}, paint);
+    target.fill(fui::Rect{outer.x, c.y, RING_GAP, c.height}, paint);
+    target.fill(fui::Rect{c.right(), c.y, RING_GAP, c.height}, paint);
+    if (!draw) {
+      // Restore the crisp 2px drop shadow on the right and bottom of the cover.
+      const auto ink = fui::Paint::solid(fui::Color::Black);
+      target.fill(fui::Rect{c.right(), static_cast<int16_t>(c.y + SHADOW_OFFSET), SHADOW_OFFSET, c.height}, ink);
+      target.fill(fui::Rect{static_cast<int16_t>(c.x + SHADOW_OFFSET), c.bottom(), c.width, SHADOW_OFFSET}, ink);
+    }
+  };
+
+  drawOrEraseRing(prevSel, false);
+  drawOrEraseRing(newSel, true);
+
+  const fui::Rect a = indicatorBounds(prevSel);
+  const fui::Rect b = indicatorBounds(newSel);
+  const int16_t ux = std::max<int16_t>(0, static_cast<int16_t>(std::min(a.x, b.x) - 2));
+  const int16_t uy = std::max<int16_t>(0, static_cast<int16_t>(std::min(a.y, b.y) - 2));
+  const int16_t ur =
+      std::min<int16_t>(static_cast<int16_t>(renderer.getScreenWidth()), static_cast<int16_t>(std::max(a.right(), b.right()) + 2));
+  const int16_t ub = std::min<int16_t>(static_cast<int16_t>(renderer.getScreenHeight()),
+                                       static_cast<int16_t>(std::max(a.bottom(), b.bottom()) + 2));
+  dirtyOut = fui::Rect{ux, uy, static_cast<int16_t>(std::max(0, ur - ux)), static_cast<int16_t>(std::max(0, ub - uy))};
+  return !dirtyOut.empty();
 }

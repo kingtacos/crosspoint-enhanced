@@ -768,6 +768,8 @@ void BaseTheme::drawButtonMenu(GfxRenderer& renderer, Rect rect, int buttonCount
 }
 
 Rect BaseTheme::drawPopup(const GfxRenderer& renderer, const char* message) const {
+  // Drain any in-flight async UI refresh before writing into the shared framebuffer.
+  renderer.waitRefreshComplete();
   const auto& metrics = UITheme::getInstance().getMetrics();
   const int marginX = metrics.popupMarginX;
   const int marginY = metrics.popupMarginY;
@@ -799,6 +801,7 @@ Rect BaseTheme::drawPopup(const GfxRenderer& renderer, const char* message) cons
 }
 
 void BaseTheme::fillPopupProgress(const GfxRenderer& renderer, const Rect& layout, const int progress) const {
+  renderer.waitRefreshComplete();
   const auto& metrics = UITheme::getInstance().getMetrics();
   const int barHeight = metrics.popupProgressBarHeight;
   const int barWidth =
@@ -820,12 +823,13 @@ void BaseTheme::fillPopupProgress(const GfxRenderer& renderer, const Rect& layou
     renderer.fillRect(barX, barY, fillWidth, barHeight, metrics.popupProgressFillInverted);
   }
 
-  renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+  renderer.displayWindow(std::max(0, barX - 2), std::max(0, barY - 2), barWidth + 4, barHeight + 4);
 }
 
 void BaseTheme::drawStatusBar(GfxRenderer& renderer, const float bookProgress, const int currentPage,
                               const int pageCount, std::string title, const int paddingBottom, const int textYOffset,
-                              const bool fillMargin, const bool isPageBookmarked, const bool pageCountEstimated) {
+                              const bool fillMargin, const bool isPageBookmarked, const bool pageCountEstimated,
+                              const std::string& titleSuffix) {
   auto metrics = UITheme::getInstance().getMetrics();
   int orientedMarginTop, orientedMarginRight, orientedMarginBottom, orientedMarginLeft;
   renderer.getOrientedViewableTRBL(&orientedMarginTop, &orientedMarginRight, &orientedMarginBottom,
@@ -941,8 +945,8 @@ void BaseTheme::drawStatusBar(GfxRenderer& renderer, const float bookProgress, c
     leftClusterWidth += bookmarkStatusIconWidth + bookmarkGap;
   }
 
-  // Draw Title
-  if (!title.empty()) {
+  // Draw Title (preserving any trailing suffix like reading-time ETA when truncating)
+  if (!title.empty() || !titleSuffix.empty()) {
     textY -= textYOffset;
     // Centered chapter title text
     // Page width minus existing content with 30px padding on each side
@@ -957,22 +961,38 @@ void BaseTheme::drawStatusBar(GfxRenderer& renderer, const float bookProgress, c
     int titleMarginLeftAdjusted = std::max(titleMarginLeft, titleMarginRight);
     int availableTitleSpace = rendererableScreenWidth - 2 * titleMarginLeftAdjusted;
 
-    int titleWidth;
-    titleWidth = renderer.getTextWidth(SMALL_FONT_ID, title.c_str());
+    static constexpr const char* kTitleSuffixSep = " · ";
+    std::string displayTitle = title.empty()
+                                   ? titleSuffix
+                                   : (titleSuffix.empty() ? title : (title + kTitleSuffixSep + titleSuffix));
+
+    int titleWidth = renderer.getTextWidth(SMALL_FONT_ID, displayTitle.c_str());
     if (titleWidth > availableTitleSpace) {
       // Not enough space to center on the screen, center it within the remaining space instead
       availableTitleSpace = rendererableScreenWidth - titleMarginLeft - titleMarginRight;
       titleMarginLeftAdjusted = titleMarginLeft;
     }
-    if (titleWidth > availableTitleSpace) {
-      title = renderer.truncatedText(SMALL_FONT_ID, title.c_str(), availableTitleSpace);
-      titleWidth = renderer.getTextWidth(SMALL_FONT_ID, title.c_str());
+    if (titleWidth > availableTitleSpace && availableTitleSpace > 0) {
+      if (!title.empty() && !titleSuffix.empty()) {
+        const std::string fullSuffix = std::string(kTitleSuffixSep) + titleSuffix;
+        const int suffixWidth = renderer.getTextWidth(SMALL_FONT_ID, fullSuffix.c_str());
+        const int ellipsisWidth = renderer.getTextWidth(SMALL_FONT_ID, "...");
+        const int remainingForTitle = availableTitleSpace - suffixWidth;
+        if (remainingForTitle > ellipsisWidth + 6) {
+          displayTitle = renderer.truncatedText(SMALL_FONT_ID, title.c_str(), remainingForTitle) + fullSuffix;
+        } else {
+          displayTitle = renderer.truncatedText(SMALL_FONT_ID, titleSuffix.c_str(), availableTitleSpace);
+        }
+      } else {
+        displayTitle = renderer.truncatedText(SMALL_FONT_ID, displayTitle.c_str(), availableTitleSpace);
+      }
+      titleWidth = renderer.getTextWidth(SMALL_FONT_ID, displayTitle.c_str());
     }
 
     renderer.drawText(SMALL_FONT_ID,
                       titleMarginLeftAdjusted + metrics.statusBarHorizontalMargin + orientedMarginLeft +
                           (availableTitleSpace - titleWidth) / 2,
-                      textY, title.c_str());
+                      textY, displayTitle.c_str());
   }
 }
 

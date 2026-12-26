@@ -9,6 +9,7 @@
 #include <HalStorage.h>
 #include <Logging.h>
 #include <Memory.h>
+#include <SpecialistRowPipeline.h>
 
 #include <cstring>
 
@@ -34,11 +35,44 @@ struct GifContext {
   uint8_t grayPalette[256] = {0};
   std::unique_ptr<uint8_t[]> grayRow;
   std::unique_ptr<uint8_t[]> whiteRow;
+  std::unique_ptr<SpecialistRowPipeline> specialist;
+  DirectPixelWriter specialistPw;
   PixelCache cache;
   bool caching{false};
   bool success{true};
   uint32_t lastYieldMs{0};
 };
+
+bool gifSpecialistEmitRow(void* user, int dstY, const uint8_t* levels, int outW) {
+  auto* ctx = reinterpret_cast<GifContext*>(user);
+  if (!ctx || !ctx->config || !ctx->renderer) return false;
+  const int outY = ctx->config->y + dstY;
+  const bool inScreenY = (outY >= 0 && outY < ctx->screenHeight);
+  if (inScreenY) ctx->specialistPw.beginRow(outY);
+
+  const bool caching = ctx->caching;
+  DirectCacheWriter cw;
+  if (caching) {
+    if (!ctx->cache.advanceTo(dstY)) {
+      ctx->success = false;
+      return false;
+    }
+    cw.init(ctx->cache.buffer, ctx->cache.bytesPerRow, ctx->cache.bandRows, ctx->cache.originX);
+    cw.beginRow(outY, ctx->config->y + ctx->cache.bandStart);
+  }
+
+  const int outXBase = ctx->config->x;
+  const int screenW = ctx->screenWidth;
+  for (int x = 0; x < outW; ++x) {
+    const int outX = outXBase + x;
+    const uint8_t q = levels[x];
+    if (inScreenY && static_cast<unsigned>(outX) < static_cast<unsigned>(screenW)) {
+      ctx->specialistPw.writePixel(outX, q);
+    }
+    if (caching) cw.writePixel(outX, q);
+  }
+  return true;
+}
 
 void updateGrayPalette(const GIFDRAW* pDraw, GifContext& ctx) {
   const uint8_t* palette24 = pDraw->pPalette24;
@@ -52,6 +86,12 @@ void updateGrayPalette(const GIFDRAW* pDraw, GifContext& ctx) {
 }
 
 void renderCanvasRow(const uint8_t* grayRow, int srcY, GifContext& ctx) {
+  if (ctx.specialist) {
+    ctx.specialist->pushSourceRow(grayRow, srcY);
+    if (ctx.specialist->error) ctx.success = false;
+    return;
+  }
+
   // Map source rows using the exact output-height ratio. During downscaling,
   // multiple source rows may map to the same output row; during upscaling, a
   // source row must be repeated across every destination row in its range.
@@ -336,6 +376,15 @@ bool GifToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
     }
   }
 
+  {
+    auto sp = makeUniqueNoThrow<SpecialistRowPipeline>();
+    if (sp && sp->init(ctx.srcWidth, ctx.srcHeight, ctx.dstWidth, ctx.dstHeight, false, config.useDithering,
+                       gifSpecialistEmitRow, &ctx)) {
+      ctx.specialistPw.init(renderer);
+      ctx.specialist = std::move(sp);
+    }
+  }
+
   int delayMs = 0;
   ctx.lastYieldMs = millis();
   const int frameState = gif->playFrame(false, &delayMs, &ctx);
@@ -346,6 +395,10 @@ bool GifToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
   }
 
   processGapRowsUpTo(ctx.srcHeight, ctx);
+  if (ctx.specialist) {
+    ctx.specialist->finish();
+    if (ctx.specialist->error) ctx.success = false;
+  }
   if (!ctx.success) {
     LOG_ERR("GIF", "GIF post-process failed: %s", imagePath.c_str());
     if (ctx.caching) ctx.cache.abort();

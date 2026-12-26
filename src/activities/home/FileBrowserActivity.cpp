@@ -352,21 +352,58 @@ void FileBrowserActivity::activateSelected() {
     return;
   }
 
-  // buildScreen() runs on the render task and reads basepath plus `files`
-  // through the row provider; mutate only under the render lock.
-  RenderLock lock(*this);
-  if (basepath.back() != '/') basepath += "/";
-
   if (isDirectory) {
-    basepath += entry.substr(0, entry.length() - 1);
-    loadFiles();
-    nav.selected = 0;
-    nav.top = 0;
-    lock.unlock();
+    // Scan the target folder off-lock so SD directory reads never block the
+    // render task, then swap under a microsecond RenderLock.
+    std::string nextPath = basepath;
+    if (nextPath.back() != '/') nextPath += "/";
+    nextPath += entry.substr(0, entry.length() - 1);
+
+    std::vector<std::string> nextFiles;
+    auto root = Storage.open(nextPath.c_str());
+    if (root && root.isDirectory()) {
+      root.rewindDirectory();
+      if (fileNameBuffer) {
+        nextFiles.reserve(64);
+        for (auto file = root.openNextFile(); file; file = root.openNextFile()) {
+          file.getName(fileNameBuffer.get(), NAME_BUFFER_SIZE);
+          const bool childDir = file.isDirectory();
+          if ((!SETTINGS.showHiddenFiles && fileNameBuffer[0] == '.') ||
+              strcmp(fileNameBuffer.get(), "System Volume Information") == 0) {
+            continue;
+          }
+          if (childDir) {
+            nextFiles.emplace_back(std::string(fileNameBuffer.get()) + "/");
+          } else {
+            std::string_view filename{fileNameBuffer.get()};
+            if (mode == Mode::PickFirmware) {
+              if (FsHelpers::checkFileExtension(filename, ".bin")) {
+                nextFiles.emplace_back(filename);
+              }
+            } else if (FsHelpers::hasReflowableBookExtension(filename) || FsHelpers::hasXtcExtension(filename) ||
+                       FsHelpers::hasImageExtension(filename)) {
+              nextFiles.emplace_back(filename);
+            }
+          }
+        }
+      }
+      root.close();
+      FsHelpers::sortFileList(nextFiles);
+    }
+
+    {
+      RenderLock lock(*this);
+      basepath = std::move(nextPath);
+      files = std::move(nextFiles);
+      prewarmedStart = -1;
+      nav.selected = 0;
+      nav.top = 0;
+    }
     requestUpdate();
   } else {
-    const std::string fullPath = basepath + entry;
-    lock.unlock();  // onSelectBook launches an activity; don't hold the lock across it
+    std::string fullPath = basepath;
+    if (fullPath.back() != '/') fullPath += "/";
+    fullPath += entry;
     onSelectBook(fullPath);
   }
 }
@@ -545,7 +582,38 @@ bool FileBrowserActivity::handleButtons() {
     return true;
   }
 
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+  // At root (or in PickFirmware mode), Back has no long-press target — fire
+  // immediately on press so returning home/canceling has zero release lag.
+  if ((basepath == "/" || mode == Mode::PickFirmware) && mappedInput.wasPressed(MappedInputManager::Button::Back)) {
+    if (basepath != "/") {
+      const std::string oldPath = basepath;
+      {
+        RenderLock lock(*this);
+        basepath.replace(basepath.find_last_of('/'), std::string::npos, "");
+        if (basepath.empty()) basepath = "/";
+        loadFiles();
+
+        const auto pos = oldPath.find_last_of('/');
+        const std::string dirName = oldPath.substr(pos + 1) + "/";
+        nav.selected = static_cast<int>(findEntry(dirName));
+        nav.top = 0;
+        nav.follow(listCount());
+      }
+      requestUpdate();
+    } else if (mode == Mode::PickFirmware) {
+      mappedInput.suppressNextRelease(MappedInputManager::Button::Back);
+      ActivityResult res;
+      res.isCancelled = true;
+      setResult(std::move(res));
+      finish();
+    } else {
+      mappedInput.suppressNextRelease(MappedInputManager::Button::Back);
+      activityManager.goHome();
+    }
+    return true;
+  }
+
+  if (mode == Mode::Books && basepath != "/" && mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     // Short press: go up one directory, or go home if at root
     if (mappedInput.getHeldTime() < GO_HOME_MS) {
       if (basepath != "/") {

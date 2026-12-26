@@ -43,6 +43,10 @@ void EpubReaderMenuActivity::onEnter() {
 }
 
 void EpubReaderMenuActivity::onExit() {
+  if (settingsDirty) {
+    settingsDirty = false;
+    SETTINGS.saveToFile();
+  }
   if (nav.selected >= 0 && nav.selected < static_cast<int>(menuItems.size())) {
     selectedAction = menuItems[nav.selected].action;
   }
@@ -163,13 +167,14 @@ void EpubReaderMenuActivity::activateIndex(const int index) {
 
   if (selectedAction == MenuAction::NIGHT_MODE) {
     SETTINGS.screenInverted = SETTINGS.screenInverted == 0 ? 1 : 0;
-    SETTINGS.saveToFile();
+    settingsDirty = true;
     requestUpdate();
     return;
   }
 
   if (selectedAction == MenuAction::BLUETOOTH) {
     toggleBluetooth();
+    markInPlaceRowDirty();
     requestUpdate();
     return;
   }
@@ -178,7 +183,8 @@ void EpubReaderMenuActivity::activateIndex(const int index) {
     const bool lightOn = !Frontlight.isOn();
     Frontlight.setOn(lightOn);
     SETTINGS.frontlightOn = lightOn ? 1 : 0;
-    SETTINGS.saveToFile();
+    settingsDirty = true;
+    markInPlaceRowDirty();
     requestUpdate();
     return;
   }

@@ -10,10 +10,9 @@
 #if __has_include(<driver/gpio.h>)
 #include <driver/gpio.h>  // gpio_hold_dis (Picco/Sticky panel probe)
 #endif
-#if FREEINK_DEVICE_STICKY
-#include <SPI.h>  // hand the shared bus pins back after the Sticky panel probe
-#endif
+#include <SPI.h>  // shared SPI bus restart after 3-wire diagnostic readback
 
+#include <atomic>
 #include <cstring>
 #include <vector>
 
@@ -51,6 +50,8 @@ constexpr uint8_t CMD_DEEP_SLEEP = 0x10;
 
 constexpr uint8_t DRIVER_OUTPUT_SCAN = 0x02;  // SM=1 interlaced, TB=0 (base)
 constexpr uint8_t SCAN_TB_FLIP = 0x01;        // OR into the scan byte for mirrorY
+
+std::atomic<uint32_t> g_lastFastRefreshMs{0};
 
 }  // namespace
 
@@ -438,28 +439,28 @@ void Ssd1677Driver::setRamArea(EpdBus& bus, uint16_t x, uint16_t y, uint16_t w, 
   // Gates are physically reversed on this panel.
   y = _h - y - h;
 
-  bus.cmd(CMD_DATA_ENTRY_MODE);
-  bus.data(dataEntry);
+  // Batch all 5 RAM-window commands into one SPI transaction (1 mutex/CS cycle
+  // instead of 18 separate beginTransaction/endTransaction pairs).
+  auto txn = bus.beginTxn();
+  txn.cmd(CMD_DATA_ENTRY_MODE);
+  txn.data(dataEntry);
 
-  bus.cmd(CMD_SET_RAM_X_RANGE);
-  bus.data(xStart % 256);
-  bus.data(xStart / 256);
-  bus.data(xEnd % 256);
-  bus.data(xEnd / 256);
+  txn.cmd(CMD_SET_RAM_X_RANGE);
+  const uint8_t xRange[4] = {static_cast<uint8_t>(xStart & 0xFF), static_cast<uint8_t>(xStart >> 8),
+                             static_cast<uint8_t>(xEnd & 0xFF), static_cast<uint8_t>(xEnd >> 8)};
+  txn.writeBytes(xRange, sizeof(xRange));
 
-  bus.cmd(CMD_SET_RAM_Y_RANGE);
-  bus.data((y + h - 1) % 256);
-  bus.data((y + h - 1) / 256);
-  bus.data(y % 256);
-  bus.data(y / 256);
+  const uint16_t yEnd = y + h - 1;
+  txn.cmd(CMD_SET_RAM_Y_RANGE);
+  const uint8_t yRange[4] = {static_cast<uint8_t>(yEnd & 0xFF), static_cast<uint8_t>(yEnd >> 8),
+                             static_cast<uint8_t>(y & 0xFF), static_cast<uint8_t>(y >> 8)};
+  txn.writeBytes(yRange, sizeof(yRange));
 
-  bus.cmd(CMD_SET_RAM_X_COUNTER);
-  bus.data(xStart % 256);
-  bus.data(xStart / 256);
+  txn.cmd(CMD_SET_RAM_X_COUNTER);
+  txn.writeBytes(xRange, 2);
 
-  bus.cmd(CMD_SET_RAM_Y_COUNTER);
-  bus.data((y + h - 1) % 256);
-  bus.data((y + h - 1) / 256);
+  txn.cmd(CMD_SET_RAM_Y_COUNTER);
+  txn.writeBytes(yRange, 2);
 }
 
 void Ssd1677Driver::writeRam(EpdBus& bus, uint8_t ramCmd, const uint8_t* data, uint32_t size) {
@@ -594,8 +595,20 @@ void Ssd1677Driver::refresh(EpdBus& bus, RefreshMode mode, bool turnOff, bool as
 
   bus.cmd(CMD_DISPLAY_UPDATE_CTRL2);
   bus.data(displayMode);
+  if (mode == RefreshMode::Fast) {
+    _lastRefreshStartMs = millis();
+    _timingFastRefresh = true;
+  } else {
+    _timingFastRefresh = false;
+  }
   bus.cmd(CMD_MASTER_ACTIVATION);
-  if (!async) bus.waitRefreshComplete("refresh");
+  if (!async) {
+    bus.waitRefreshComplete("refresh");
+    if (_timingFastRefresh) {
+      g_lastFastRefreshMs.store(millis() - _lastRefreshStartMs, std::memory_order_relaxed);
+      _timingFastRefresh = false;
+    }
+  }
   if (boardLut) setCustomLut(bus, false, nullptr);
 #if defined(SSD1677_PROBE_DEBUG) && SSD1677_PROBE_DEBUG
   // esp_rom_printf hits the always-on IDF console; Serial (HWCDC) drops on S3.
@@ -642,28 +655,130 @@ void Ssd1677Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev,
 // re-seeds the baseline itself (cleanupGrayscaleBuffers).
 bool Ssd1677Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode,
                                  bool turnOff) {
+  _pendingWindowSync = false;
   displayImpl(bus, fb, prev, mode, turnOff, /*async=*/true);
+  return true;
+}
+
+bool Ssd1677Driver::displayStartSynced(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode,
+                                       bool turnOff) {
+  _pendingWindowSync = false;
+  displayImpl(bus, fb, prev, mode, turnOff, /*async=*/true, /*syncAfter=*/true);
+  return true;
+}
+
+bool Ssd1677Driver::displayWindowStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y,
+                                       uint16_t w, uint16_t h, bool turnOff) {
+  if (x + w > _w || y + h > _h) return false;
+  if (x % 8 != 0 || w % 8 != 0) return false;
+  if (!fb) return false;
+
+  _pendingWindowSync = false;
+  if (_inGrayscaleMode || _needsGrayClear) {
+    const RefreshMode cleanMode = _cfg.halfSeqOverride ? RefreshMode::Half : RefreshMode::Full;
+    displayImpl(bus, fb, nullptr, cleanMode, turnOff, /*async=*/true);
+    if (_cfg.blackPulseClean) _pendingFrameSync = true;
+    return true;
+  }
+
+  const uint16_t windowWidthBytes = w / 8;
+  const uint16_t xBytes = x / 8;
+  auto writeWindowRam = [&](uint8_t ramCmd, const uint8_t* src) {
+    bus.cmd(ramCmd);
+    auto txn = bus.beginTxn();
+    if (windowWidthBytes <= 64) {
+      // Pack narrow portrait rows (e.g. 8 bytes x 480) into 512B bursts to
+      // amortize SPI FIFO setup overhead (~60x fewer writeBytes calls).
+      alignas(4) uint8_t staging[512];
+      uint16_t staged = 0;
+      for (uint16_t row = 0; row < h; row++) {
+        if (staged + windowWidthBytes > sizeof(staging)) {
+          txn.writeBytes(staging, staged);
+          staged = 0;
+        }
+        const uint32_t srcOffset = static_cast<uint32_t>(y + row) * _wb + xBytes;
+        memcpy(staging + staged, src + srcOffset, windowWidthBytes);
+        staged += windowWidthBytes;
+      }
+      if (staged > 0) txn.writeBytes(staging, staged);
+    } else {
+      for (uint16_t row = 0; row < h; row++) {
+        const uint32_t srcOffset = static_cast<uint32_t>(y + row) * _wb + xBytes;
+        txn.writeBytes(src + srcOffset, windowWidthBytes);
+      }
+    }
+  };
+
+  setRamArea(bus, x, y, w, h);
+  writeWindowRam(CMD_WRITE_RAM_BW, fb);
+  if (prev != nullptr) {
+    writeWindowRam(CMD_WRITE_RAM_RED, prev);
+  }
+
+  refresh(bus, RefreshMode::Fast, turnOff, /*async=*/true);
+
+  if (prev == nullptr) {
+    _pendingWindowSync = true;
+    _pendingWinX = x;
+    _pendingWinY = y;
+    _pendingWinW = w;
+    _pendingWinH = h;
+  }
   return true;
 }
 
 void Ssd1677Driver::displayFinish(EpdBus& bus, const uint8_t* fb) {
   bus.waitRefreshComplete("refresh");
-  if (_pendingFrameSync && fb) {
+  if (_timingFastRefresh) {
+    g_lastFastRefreshMs.store(millis() - _lastRefreshStartMs, std::memory_order_relaxed);
+    _timingFastRefresh = false;
+  }
+  if (_pendingWindowSync && fb) {
+    const uint16_t windowWidthBytes = _pendingWinW / 8;
+    const uint16_t xBytes = _pendingWinX / 8;
+    auto writeWindowRam = [&](uint8_t ramCmd, const uint8_t* src) {
+      bus.cmd(ramCmd);
+      auto txn = bus.beginTxn();
+      if (windowWidthBytes <= 64) {
+        alignas(4) uint8_t staging[512];
+        uint16_t staged = 0;
+        for (uint16_t row = 0; row < _pendingWinH; row++) {
+          if (staged + windowWidthBytes > sizeof(staging)) {
+            txn.writeBytes(staging, staged);
+            staged = 0;
+          }
+          const uint32_t srcOffset = static_cast<uint32_t>(_pendingWinY + row) * _wb + xBytes;
+          memcpy(staging + staged, src + srcOffset, windowWidthBytes);
+          staged += windowWidthBytes;
+        }
+        if (staged > 0) txn.writeBytes(staging, staged);
+      } else {
+        for (uint16_t row = 0; row < _pendingWinH; row++) {
+          const uint32_t srcOffset = static_cast<uint32_t>(_pendingWinY + row) * _wb + xBytes;
+          txn.writeBytes(src + srcOffset, windowWidthBytes);
+        }
+      }
+    };
+    setRamArea(bus, _pendingWinX, _pendingWinY, _pendingWinW, _pendingWinH);
+    writeWindowRam(CMD_WRITE_RAM_BW, fb);
+    writeWindowRam(CMD_WRITE_RAM_RED, fb);
+  } else if (_pendingFrameSync && fb) {
     // The facade retains the displayed frame until finish (or supplies its
     // shadow). Never rewrite the differential baseline during the waveform.
     setRamArea(bus, 0, 0, _w, _h);
     writeRam(bus, CMD_WRITE_RAM_BW, fb, _bufferSize);
     writeRam(bus, CMD_WRITE_RAM_RED, fb, _bufferSize);
   }
+  _pendingWindowSync = false;
   _pendingFrameSync = false;
   if (_pendingPowerOff) {
     _pendingPowerOff = false;
-    powerOffController(bus);
+    powerOffController(bus, 1);
   }
 }
 
 void Ssd1677Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff,
-                                bool async) {
+                                bool async, bool syncAfter) {
   const bool cold = _needsInitialFull;
   _pendingFrameSync = _cfg.blackPulseClean && async;
   if (_needsGrayClear) {
@@ -753,6 +868,12 @@ void Ssd1677Driver::displayImpl(EpdBus& bus, const uint8_t* fb, const uint8_t* p
   // BW/RED baseline instead of assuming BW survived the refresh unchanged.
   // On FULL/HALF refreshes without blackPulseClean, both BW and RED were already
   // written with `fb` right before activation — skip the redundant 96 KB rewrite.
+  if (async && syncAfter && (prev == nullptr || _cfg.blackPulseClean) &&
+      (mode == RefreshMode::Fast || _cfg.blackPulseClean)) {
+    // Only schedule post-refresh baseline sync when the EFFECTIVE (post-promotion)
+    // mode is Fast (or blackPulseClean); Full/Half already wrote both BW & RED.
+    _pendingFrameSync = true;
+  }
   if ((prev == nullptr || _cfg.blackPulseClean) && !async &&
       (mode == RefreshMode::Fast || _cfg.blackPulseClean)) {
     setRamArea(bus, 0, 0, _w, _h);
@@ -785,9 +906,26 @@ void Ssd1677Driver::displayWindow(EpdBus& bus, const uint8_t* fb, const uint8_t*
   auto writeWindowRam = [&](uint8_t ramCmd, const uint8_t* src) {
     bus.cmd(ramCmd);
     auto txn = bus.beginTxn();
-    for (uint16_t row = 0; row < h; row++) {
-      const uint32_t srcOffset = static_cast<uint32_t>(y + row) * _wb + xBytes;
-      txn.writeBytes(src + srcOffset, windowWidthBytes);
+    if (windowWidthBytes <= 64) {
+      // Pack narrow portrait rows (e.g. 8 bytes x 480) into 512B bursts to
+      // amortize SPI FIFO setup overhead (~60x fewer writeBytes calls).
+      alignas(4) uint8_t staging[512];
+      uint16_t staged = 0;
+      for (uint16_t row = 0; row < h; row++) {
+        if (staged + windowWidthBytes > sizeof(staging)) {
+          txn.writeBytes(staging, staged);
+          staged = 0;
+        }
+        const uint32_t srcOffset = static_cast<uint32_t>(y + row) * _wb + xBytes;
+        memcpy(staging + staged, src + srcOffset, windowWidthBytes);
+        staged += windowWidthBytes;
+      }
+      if (staged > 0) txn.writeBytes(staging, staged);
+    } else {
+      for (uint16_t row = 0; row < h; row++) {
+        const uint32_t srcOffset = static_cast<uint32_t>(y + row) * _wb + xBytes;
+        txn.writeBytes(src + srcOffset, windowWidthBytes);
+      }
     }
   };
 
@@ -1028,6 +1166,122 @@ bool g_x4ReaderMode = false;
 
 void setX4ReaderMode(bool reading) { g_x4ReaderMode = reading; }
 bool isX4ReaderMode() { return g_x4ReaderMode; }
+uint32_t lastSsd1677FastRefreshMs() { return g_lastFastRefreshMs.load(std::memory_order_relaxed); }
+
+Ssd1677Diagnostics readSsd1677Diagnostics(bool runAutoVcom) {
+  Ssd1677Diagnostics out{};
+  const auto& b = BoardConfig::ACTIVE;
+  const auto& d = b.display;
+  if (d.cs < 0 || d.dc < 0 || d.sclk < 0 || d.mosi < 0) return out;
+
+  const bool hadSpi = SPI.bus() != nullptr;
+  const int8_t ss = hadSpi ? SPI.pinSS() : -1;
+  if (hadSpi) SPI.end();
+
+  pinMode(d.cs, OUTPUT);
+  digitalWrite(d.cs, HIGH);
+  pinMode(d.dc, OUTPUT);
+  digitalWrite(d.dc, HIGH);
+  pinMode(d.sclk, OUTPUT);
+  digitalWrite(d.sclk, LOW);
+  pinMode(d.mosi, OUTPUT);
+
+  const auto clockPulse = [&] {
+    digitalWrite(d.sclk, HIGH);
+    delayMicroseconds(5);
+    digitalWrite(d.sclk, LOW);
+    delayMicroseconds(5);
+  };
+  const auto writeByte = [&](uint8_t v) {
+    pinMode(d.mosi, OUTPUT);
+    for (int i = 0; i < 8; ++i, v <<= 1) {
+      digitalWrite(d.mosi, (v & 0x80) ? HIGH : LOW);
+      clockPulse();
+    }
+  };
+  const auto sendCmd = [&](uint8_t cmd) {
+    digitalWrite(d.cs, LOW);
+    digitalWrite(d.dc, LOW);
+    delayMicroseconds(5);
+    writeByte(cmd);
+    digitalWrite(d.cs, HIGH);
+    delayMicroseconds(5);
+  };
+  const auto sendCmdData = [&](uint8_t cmd, uint8_t data) {
+    digitalWrite(d.cs, LOW);
+    digitalWrite(d.dc, LOW);
+    delayMicroseconds(5);
+    writeByte(cmd);
+    digitalWrite(d.dc, HIGH);
+    delayMicroseconds(5);
+    writeByte(data);
+    digitalWrite(d.cs, HIGH);
+    delayMicroseconds(5);
+  };
+  const auto readCmd = [&](uint8_t cmd, uint8_t* buf, uint8_t n) {
+    digitalWrite(d.cs, LOW);
+    digitalWrite(d.dc, LOW);
+    delayMicroseconds(5);
+    writeByte(cmd);
+    pinMode(d.mosi, INPUT_PULLUP);
+    digitalWrite(d.dc, HIGH);
+    delayMicroseconds(5);
+    for (uint8_t k = 0; k < n; ++k) {
+      uint8_t v = 0;
+      for (int i = 0; i < 8; ++i) {
+        digitalWrite(d.sclk, HIGH);
+        delayMicroseconds(5);
+        v = static_cast<uint8_t>((v << 1) | (digitalRead(d.mosi) == HIGH ? 1 : 0));
+        digitalWrite(d.sclk, LOW);
+        delayMicroseconds(5);
+      }
+      buf[k] = v;
+    }
+    digitalWrite(d.cs, HIGH);
+    pinMode(d.mosi, OUTPUT);
+    delayMicroseconds(5);
+  };
+  const auto waitBusyLow = [&](uint32_t timeoutMs) {
+    const uint32_t t0 = millis();
+    while (d.busy >= 0 && digitalRead(d.busy) == HIGH && (millis() - t0) < timeoutMs) {
+      delay(1);
+    }
+    return millis() - t0;
+  };
+
+  // Select internal temp sensor, power clock+analog and load temperature (0xE0).
+  sendCmdData(CMD_TEMP_SENSOR_CONTROL, 0x80);
+  sendCmdData(CMD_DISPLAY_UPDATE_CTRL2, 0xE0);
+  sendCmd(CMD_MASTER_ACTIVATION);
+  waitBusyLow(1500);
+
+  uint8_t tempBuf[2] = {};
+  readCmd(0x1B, tempBuf, 2);
+  out.tempC = static_cast<int8_t>(tempBuf[0]);
+  out.tempFrac = static_cast<uint8_t>((tempBuf[1] >> 4) & 0x0F);
+
+  uint8_t otpBuf[2] = {};
+  readCmd(0x2D, otpBuf, 2);
+  out.otpVcom = otpBuf[1];
+
+  if (runAutoVcom) {
+    // CMD 0x29: normal VCOM sense mode (bit 6 = 1), duration = 2 + 1 = 3 seconds.
+    // CMD 0x28: enter VCOM sensing (volatile only — never calls 0x2A OTP program).
+    sendCmdData(0x29, 0x42);
+    sendCmd(0x28);
+    delay(20);
+    waitBusyLow(6000);
+    uint8_t sensedBuf[2] = {};
+    readCmd(0x2D, sensedBuf, 2);
+    out.sensedVcom = sensedBuf[1];
+  }
+
+  out.valid = true;
+  if (hadSpi) {
+    SPI.begin(d.sclk, b.sd.miso, d.mosi, ss);
+  }
+  return out;
+}
 
 PanelDriver& ssd1677Driver() {
   static Ssd1677Driver instance(ssd1677ActiveConfig());

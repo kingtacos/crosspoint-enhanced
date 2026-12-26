@@ -33,6 +33,7 @@
 #include "SilentRestart.h"
 #include "StatusBarSettingsActivity.h"
 #include "TextSettingsActivity.h"
+#include "UiLutTunerActivity.h"
 #include "activities/network/WifiSelectionActivity.h"
 #include "activities/util/IntervalSelectionActivity.h"
 #include "components/UITheme.h"
@@ -82,6 +83,10 @@ SettingsSection sectionFor(const SettingInfo& setting) {
 
 // Device-only action rows added per section, beyond the shared list.
 constexpr size_t EXTRA_ROWS_PER_SECTION = 6;
+// Persist discovered dictionaries across SettingsActivity(Reader) visits so
+// entering Reader settings doesn't rescan SD on every visit.
+std::vector<DictionaryEntry> s_cachedDictionaries;
+bool s_dictionariesDiscovered = false;
 }  // namespace
 
 void SettingsActivity::rebuildSettings(const bool rescanExternal) {
@@ -90,8 +95,12 @@ void SettingsActivity::rebuildSettings(const bool rescanExternal) {
     // reader activity ran — otherwise the font-family picker shows stale list.
     sdFontSystem.refreshIfDirty();
     if (section == SettingsSection::Reader) {
-      cachedDictionaries.clear();
-      DictionaryRegistry::discover(cachedDictionaries);
+      if (!s_dictionariesDiscovered) {
+        s_cachedDictionaries.clear();
+        DictionaryRegistry::discover(s_cachedDictionaries);
+        s_dictionariesDiscovered = true;
+      }
+      cachedDictionaries = s_cachedDictionaries;
     }
   }
 
@@ -111,6 +120,13 @@ void SettingsActivity::rebuildSettings(const bool rescanExternal) {
   // Language leads so a user stuck in an unfamiliar language finds it first.
   addAction(SettingsSection::General, StrId::STR_LANGUAGE, SettingAction::Language);
   addAction(SettingsSection::General, StrId::STR_KEYBOARD_LAYOUTS, SettingAction::KeyboardLayouts);
+#ifdef FREEINK_SSD1677_CONFIG
+  if (section == SettingsSection::Display && BoardConfig::ACTIVE.board == BoardConfig::Board::XteinkX4) {
+    SettingInfo lab = SettingInfo::Action(StrId::STR_NONE_OPT, SettingAction::UiLutTuner);
+    lab.literalLabel = "UI Waveform Lab";
+    settings.push_back(std::move(lab));
+  }
+#endif
   addAction(SettingsSection::Reader, StrId::STR_TEXT_SETTINGS, SettingAction::TextSettings);
   addAction(SettingsSection::Reader, StrId::STR_MANAGE_FONTS, SettingAction::DownloadFonts);
   if (BoardConfig::hasHomeKey()) {
@@ -190,7 +206,7 @@ void SettingsActivity::rebuildRowItems() {
   rowItems_.reserve(settings.size());
   for (size_t i = 0; i < settings.size(); i++) {
     fui::ListItem item;
-    item.label = I18N.get(settings[i].nameId);
+    item.label = settings[i].literalLabel ? settings[i].literalLabel : I18N.get(settings[i].nameId);
     item.actionValue = static_cast<int16_t>(i);
     rowItems_.push_back(item);
   }
@@ -301,7 +317,9 @@ void SettingsActivity::toggleSelectedSetting() {
     }
   } else if (setting.type == SettingType::ACTION) {
     flushSettingsIfDirty();
-    auto resultHandler = [this](const ActivityResult&) { SETTINGS.saveToFile(); };
+    auto resultHandler = [this](const ActivityResult& res) {
+      if (!res.isCancelled) SETTINGS.saveToFile();
+    };
 
     switch (setting.action) {
       case SettingAction::HomeButton: {
@@ -419,6 +437,15 @@ void SettingsActivity::toggleSelectedSetting() {
         } else {
           LOG_ERR("SETTINGS", "OOM: KeyboardLayoutsActivity");
         }
+        break;
+      case SettingAction::UiLutTuner:
+#ifdef FREEINK_SSD1677_CONFIG
+        if (auto activity = makeUniqueNoThrow<UiLutTunerActivity>(renderer, mappedInput)) {
+          startActivityForResult(std::move(activity), nullptr);
+        } else {
+          LOG_ERR("SETTINGS", "OOM: UiLutTunerActivity");
+        }
+#endif
         break;
       case SettingAction::About:
         if (auto activity = makeUniqueNoThrow<AboutActivity>(renderer, mappedInput)) {

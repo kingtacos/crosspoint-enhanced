@@ -4,6 +4,10 @@
 #include <sdkconfig.h>
 
 #include <cstring>
+#ifdef ESP_PLATFORM
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+#endif
 #ifndef ARDUINO
 #include <fstream>
 #include <vector>
@@ -255,6 +259,11 @@ void FreeInkDisplay::selectDriver() {
 const char* FreeInkDisplay::getControllerName() const { return _driver ? _driver->controllerName() : nullptr; }
 
 void FreeInkDisplay::begin() {
+#ifdef ESP_PLATFORM
+  if (_syncMutex == nullptr) {
+    _syncMutex = xSemaphoreCreateMutex();
+  }
+#endif
   cancelGrayscalePass();
   DisplayPmLock pmLock;
   selectDriver();
@@ -631,17 +640,24 @@ void FreeInkDisplay::syncPendingAsync() {
   // Single pending state: any deferred refresh — X4 async fire or X3 split —
   // completes through the driver's displayFinish(), which waits out the
   // waveform (ISR edge wait, done-level fast path) and runs any post-waveform
-  // pipeline (X3 DTM1 sync + conditioning). A plain waitBusy would skip that
-  // and leave the controller mid-pipeline.
-  if (!_refreshPending) return;
-  DisplayPmLock pmLock;
-#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
-  _driver->displayFinish(_bus, _pendingSingleBufferFrame);
-  _pendingSingleBufferFrame = nullptr;
-#else
-  _driver->displayFinish(_bus, frameBufferActive ? frameBufferActive : frameBuffer);
+  // pipeline (X3 DTM1 sync + conditioning or X4 BW+RED baseline sync).
+#ifdef ESP_PLATFORM
+  const bool locked = (_syncMutex != nullptr) &&
+                      (xSemaphoreTake(static_cast<SemaphoreHandle_t>(_syncMutex), portMAX_DELAY) == pdTRUE);
 #endif
-  _refreshPending = false;
+  if (_refreshPending) {
+    DisplayPmLock pmLock;
+#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+    _driver->displayFinish(_bus, _pendingSingleBufferFrame);
+    _pendingSingleBufferFrame = nullptr;
+#else
+    _driver->displayFinish(_bus, frameBufferActive ? frameBufferActive : frameBuffer);
+#endif
+    _refreshPending = false;
+  }
+#ifdef ESP_PLATFORM
+  if (locked) xSemaphoreGive(static_cast<SemaphoreHandle_t>(_syncMutex));
+#endif
 }
 
 void FreeInkDisplay::powerOffBetweenFrames() {
@@ -872,6 +888,44 @@ void FreeInkDisplay::syncRedRamFromFrameBuffer() {
 // lives in displayAsyncImpl's noShadow path.
 void FreeInkDisplay::displayBufferAsyncNoShadow(RefreshMode mode) {
   displayAsyncImpl(mode, /*turnOffScreen=*/false, /*noShadow=*/true);
+}
+
+void FreeInkDisplay::displayBufferAsyncSynced(RefreshMode mode) {
+  cancelGrayscalePass();
+  _grayPassFailed = false;
+  if (_inverted || _inversionDirty || !_driver || !_driver->supportsAsyncDisplay()) {
+    displayBuffer(mode, false);
+    return;
+  }
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  _refreshPending = _driver->displayStartSynced(_bus, frameBuffer, nullptr, toInternal(mode), false);
+  _pendingSingleBufferFrame = frameBuffer;
+  _shadowValid = false;
+#else
+  const RefreshMode effMode = resolveReleasedMode(mode);
+  _refreshPending =
+      _driver->displayStartSynced(_bus, frameBuffer, consumePrevFrameFor(effMode), toInternal(effMode), false);
+  swapBuffers();
+#endif
+}
+
+void FreeInkDisplay::displayWindowAsync(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen) {
+  cancelGrayscalePass();
+  if (_inverted || _inversionDirty || !_driver || !_driver->supportsAsyncDisplay()) {
+    displayWindow(x, y, w, h, turnOffScreen);
+    return;
+  }
+  DisplayPmLock pmLock;
+  syncPendingAsync();
+#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  _refreshPending = _driver->displayWindowStart(_bus, frameBuffer, nullptr, x, y, w, h, turnOffScreen);
+  _pendingSingleBufferFrame = frameBuffer;
+  _shadowValid = false;
+#else
+  _refreshPending = _driver->displayWindowStart(_bus, frameBuffer, frameBufferActive, x, y, w, h, turnOffScreen);
+#endif
 }
 
 void FreeInkDisplay::displayWindow(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen) {

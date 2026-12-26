@@ -264,6 +264,8 @@ void GfxRenderer::insertFont(const int fontId, EpdFontFamily font) {
   auto result = fontMap.insert({fontId, font});
   if (!result.second) {
     LOG_ERR("GFX", "Font ID %d already registered, ignoring duplicate", fontId);
+  } else {
+    rebuildFontTable();
   }
 }
 
@@ -276,13 +278,13 @@ int GfxRenderer::resolveTextFontId(const int fontId, const char* text, const Epd
     return fontId;  // no fallback registered for this font
   }
   const int fallbackFontId = fbIt->second;
-  const auto fontIt = fontMap.find(fontId);
-  const auto fallbackIt = fontMap.find(fallbackFontId);
-  if (fontIt == fontMap.end() || fallbackIt == fontMap.end()) {
+  const EpdFontFamily* primaryPtr = findFontFamily(fontId);
+  const EpdFontFamily* fallbackPtr = findFontFamily(fallbackFontId);
+  if (!primaryPtr || !fallbackPtr) {
     return fontId;  // unknown primary or fallback not loaded — let the caller handle it
   }
-  const EpdFontFamily& primary = fontIt->second;
-  const EpdFontFamily& fallback = fallbackIt->second;
+  const EpdFontFamily& primary = *primaryPtr;
+  const EpdFontFamily& fallback = *fallbackPtr;
   const char* cursor = text;
   uint32_t cp;
   while ((cp = utf8NextCodepoint(reinterpret_cast<const uint8_t**>(&cursor)))) {
@@ -459,6 +461,17 @@ void GfxRenderer::displayWindow(int x, int y, int width, int height) const {
                                               display.getDisplayHeight());
   if (!mem.valid) return;
   display.displayWindow(mem.x, mem.y, mem.w, mem.h);
+}
+
+void GfxRenderer::displayWindowAsync(int x, int y, int width, int height) const {
+  if (fadingFix) {
+    displayWindow(x, y, width, height);
+    return;
+  }
+  const auto mem = screenRectToAlignedMemRect(orientation, x, y, width, height, display.getDisplayWidth(),
+                                              display.getDisplayHeight());
+  if (!mem.valid) return;
+  display.displayWindowAsync(mem.x, mem.y, mem.w, mem.h);
 }
 
 enum class TextRotation { None, Rotated90CW };
@@ -666,8 +679,8 @@ int GfxRenderer::getTextWidth(const int fontId, const char* text, const EpdFontF
   // Measure with the same font drawText would render with (see resolveTextFontId)
   // so wrapping, truncation and centering of non-Latin strings stay consistent.
   const int resolvedFontId = resolveTextFontId(fontId, text, style);
-  const auto fontIt = fontMap.find(resolvedFontId);
-  if (fontIt == fontMap.end()) {
+  const EpdFontFamily* fontPtr = findFontFamily(resolvedFontId);
+  if (!fontPtr) {
     LOG_ERR("GFX", "Font %d not found", resolvedFontId);
     return 0;
   }
@@ -675,15 +688,15 @@ int GfxRenderer::getTextWidth(const int fontId, const char* text, const EpdFontF
   std::string visual;
   const char* renderedText = resolveVisualText(text, visual, baseDir);
 
-  // Redirected to the SD fallback: batch-load the string's glyphs so the
-  // per-codepoint measurement loop below doesn't fault them in one SD read
-  // at a time (#2725).
+  // Redirected to the SD fallback: batch-load both metrics and bitmaps so the
+  // drawText() that typically follows 1ms later doesn't invalidate a
+  // metadata-only mini table and re-open SD a second time.
   if (resolvedFontId != fontId) {
-    ensureSdGlyphsResident(resolvedFontId, renderedText, style, true);
+    ensureSdGlyphsResident(resolvedFontId, renderedText, style, false);
   }
 
   int w = 0, h = 0;
-  fontIt->second.getTextDimensions(renderedText, &w, &h, style);
+  fontPtr->getTextDimensions(renderedText, &w, &h, style);
   return w;
 }
 
@@ -753,12 +766,12 @@ void GfxRenderer::drawText(const int fontId, const int x, const int y, const cha
     ensureSdGlyphsResident(resolvedFontId, renderedText, style, false);
   }
 
-  const auto fontIt = fontMap.find(resolvedFontId);
-  if (fontIt == fontMap.end()) {
+  const EpdFontFamily* fontPtr = findFontFamily(resolvedFontId);
+  if (!fontPtr) {
     LOG_ERR("GFX", "Font %d not found", resolvedFontId);
     return;
   }
-  const auto& font = fontIt->second;
+  const auto& font = *fontPtr;
   const EpdFontData* fontData = font.getData(style);
 
   const char* textCursor = renderedText;
@@ -1790,11 +1803,18 @@ void GfxRenderer::fillPolygon(const int* xPoints, const int* yPoints, int numPoi
   if (minY < 0) minY = 0;
   if (maxY >= getScreenHeight()) maxY = getScreenHeight() - 1;
 
-  // Allocate node buffer for scanline algorithm
-  auto nodeX = makeUniqueNoThrow<int[]>(numPoints);
-  if (!nodeX) {
-    LOG_ERR("GFX", "!! Failed to allocate polygon node buffer");
-    return;
+  // Use a small stack buffer for common UI polygons (triangles/quads) to avoid
+  // heap allocations on every render frame.
+  int stackNodes[16];
+  std::unique_ptr<int[]> heapNodes;
+  int* nodeX = stackNodes;
+  if (numPoints > 16) {
+    heapNodes = makeUniqueNoThrow<int[]>(numPoints);
+    if (!heapNodes) {
+      LOG_ERR("GFX", "!! Failed to allocate polygon node buffer");
+      return;
+    }
+    nodeX = heapNodes.get();
   }
 
   // Scanline fill algorithm
@@ -1815,7 +1835,7 @@ void GfxRenderer::fillPolygon(const int* xPoints, const int* yPoints, int numPoi
     }
 
     // Sort nodes by X
-    std::sort(nodeX.get(), nodeX.get() + nodes);
+    std::sort(nodeX, nodeX + nodes);
 
     // Fill between pairs of nodes
     for (int i = 0; i < nodes - 1; i += 2) {
@@ -1914,6 +1934,15 @@ void GfxRenderer::displayBufferAsync(HalDisplay::RefreshMode refreshMode) const 
   display.displayBufferAsync(refreshMode);
 }
 
+void GfxRenderer::displayBufferAsyncSynced(HalDisplay::RefreshMode refreshMode) const {
+  refreshMode = applyPromotedRefresh(refreshMode);
+  if (fadingFix) {
+    display.displayBuffer(refreshMode, fadingFix);
+    return;
+  }
+  display.displayBufferAsyncSynced(refreshMode);
+}
+
 void GfxRenderer::waitRefreshComplete() const { display.waitRefreshComplete(); }
 
 bool GfxRenderer::supportsAsyncRefresh() const { return !fadingFix && display.supportsAsyncRefresh(); }
@@ -1963,29 +1992,30 @@ std::string GfxRenderer::truncatedText(const int fontId, const char* text, const
                                        const EpdFontFamily::Style style) const {
   if (!text || maxWidth <= 0) return "";
 
-  std::string item = text;
-  // U+2026 HORIZONTAL ELLIPSIS (UTF-8: 0xE2 0x80 0xA6)
-  const char* ellipsis = "\xe2\x80\xa6";
-  int textWidth = getTextWidth(fontId, item.c_str(), style);
+  // Measure directly from caller buffer before allocating any std::string.
+  int textWidth = getTextWidth(fontId, text, style);
   if (textWidth <= maxWidth) {
-    // Text fits, return as is
-    return item;
+    return std::string(text);
   }
 
+  const size_t textLen = std::strlen(text);
+  // U+2026 HORIZONTAL ELLIPSIS (UTF-8: 0xE2 0x80 0xA6)
+  const char* ellipsis = "\xe2\x80\xa6";
+
   size_t charCount = 0;
-  for (const unsigned char c : item) {
-    if ((c & 0xC0) != 0x80) ++charCount;
+  for (size_t i = 0; i < textLen; ++i) {
+    if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80) ++charCount;
   }
 
   std::string candidate;
-  candidate.reserve(item.size() + 3);
+  candidate.reserve(textLen + 3);
   const auto setCandidate = [&](const size_t characterCount) {
     size_t end = 0;
-    for (size_t count = 0; end < item.size() && count < characterCount; ++count) {
+    for (size_t count = 0; end < textLen && count < characterCount; ++count) {
       ++end;
-      while (end < item.size() && (static_cast<unsigned char>(item[end]) & 0xC0) == 0x80) ++end;
+      while (end < textLen && (static_cast<unsigned char>(text[end]) & 0xC0) == 0x80) ++end;
     }
-    candidate.assign(item.data(), end);
+    candidate.assign(text, end);
     candidate += ellipsis;
   };
 
@@ -2427,41 +2457,41 @@ int GfxRenderer::drawScaledCodepoint(const int fontId, const uint32_t cp, const 
 }
 
 int GfxRenderer::getFontAscenderSize(const int fontId) const {
-  const auto fontIt = fontMap.find(fontId);
-  if (fontIt == fontMap.end()) {
+  const EpdFontFamily* fontPtr = findFontFamily(fontId);
+  if (!fontPtr) {
     LOG_ERR("GFX", "Font %d not found", fontId);
     return 0;
   }
 
-  return fontIt->second.getData(EpdFontFamily::REGULAR)->ascender;
+  return fontPtr->getData(EpdFontFamily::REGULAR)->ascender;
 }
 
 int GfxRenderer::getLineHeight(const int fontId) const {
-  const auto fontIt = fontMap.find(fontId);
-  if (fontIt == fontMap.end()) {
+  const EpdFontFamily* fontPtr = findFontFamily(fontId);
+  if (!fontPtr) {
     LOG_ERR("GFX", "Font %d not found", fontId);
     return 0;
   }
 
-  return fontIt->second.getData(EpdFontFamily::REGULAR)->advanceY;
+  return fontPtr->getData(EpdFontFamily::REGULAR)->advanceY;
 }
 
 int GfxRenderer::getLineHeight(const int fontId, const float compression) const {
-  const auto fontIt = fontMap.find(fontId);
-  if (fontIt == fontMap.end()) {
+  const EpdFontFamily* fontPtr = findFontFamily(fontId);
+  if (!fontPtr) {
     LOG_ERR("GFX", "Font %d not found", fontId);
     return 0;
   }
-  return static_cast<int>(fontIt->second.getSizeInPixels() * compression + 0.5f);
+  return static_cast<int>(fontPtr->getSizeInPixels() * compression + 0.5f);
 }
 
 int GfxRenderer::getTextHeight(const int fontId) const {
-  const auto fontIt = fontMap.find(fontId);
-  if (fontIt == fontMap.end()) {
+  const EpdFontFamily* fontPtr = findFontFamily(fontId);
+  if (!fontPtr) {
     LOG_ERR("GFX", "Font %d not found", fontId);
     return 0;
   }
-  return fontIt->second.getData(EpdFontFamily::REGULAR)->ascender;
+  return fontPtr->getData(EpdFontFamily::REGULAR)->ascender;
 }
 
 void GfxRenderer::drawTextRotated90CW(const int fontId, const int x, const int y, const char* text, const bool black,

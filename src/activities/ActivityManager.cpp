@@ -76,35 +76,29 @@ void ActivityManager::renderTaskTrampoline(void* param) {
 }
 
 void ActivityManager::renderTaskLoop() {
-  uint32_t lastRenderEndMs = 0;
   while (true) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    // Burst coalescing: if a new update arrived while the previous render was
-    // still in flight (rapid multi-tap), wait 35 ms for any follow-up tap so
-    // 3-4 quick presses collapse into a single crisp jump. Skip if a caller is
-    // synchronously blocked in requestUpdateAndWait().
-    if (lastRenderEndMs != 0 && (millis() - lastRenderEndMs) < 20) {
-      bool hasWaiter = false;
-      taskENTER_CRITICAL(&activityManagerSpinlock);
-      hasWaiter = (waitingTaskHandle != nullptr);
-      taskEXIT_CRITICAL(&activityManagerSpinlock);
-      if (!hasWaiter) {
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(35));
-      }
-    }
+    // Keep CPU at full speed across both CPU render and displayFinish() SPI sync
+    // so idle power-saving never drops APB to 10 MHz mid-transfer.
+    HalPowerManager::Lock powerLock;
     // Acquire the lock before reading currentActivity to avoid a TOCTOU race
     // where the main task deletes the activity between the null-check and render().
-    RenderLock lock;
-    if (currentActivity) {
-      HalPowerManager::Lock powerLock;  // Ensure we don't go into low-power mode while rendering
-      // Night mode is a global output polarity applied to every activity.
-      // The sleep screen forces normal polarity itself (SleepActivity).
-      display.setInverted(SETTINGS.screenInverted != 0);
-      const uint32_t renderingVisit = screenVisit;
-      currentActivity->render(std::move(lock));
-      paintedVisit.store(renderingVisit, std::memory_order_release);
+    {
+      RenderLock lock;
+      if (currentActivity) {
+        // Night mode is a global output polarity applied to every activity.
+        // The sleep screen forces normal polarity itself (SleepActivity).
+        display.setInverted(SETTINGS.screenInverted != 0);
+        const uint32_t renderingVisit = screenVisit;
+        currentActivity->render(std::move(lock));
+        paintedVisit.store(renderingVisit, std::memory_order_release);
+      }
     }
-    lastRenderEndMs = millis();
+    // RenderLock is now released! Wait out any async e-ink waveform (and its
+    // post-refresh BW+RED baseline sync) while the main loop stays 100% live
+    // for button input, navigation, and screen transitions. Any rapid multi-taps
+    // arriving during EPD_BUSY naturally coalesce into the next immediate wake.
+    display.waitRefreshComplete();
     // Notify any task blocked in requestUpdateAndWait() that the render is done.
     TaskHandle_t waiter = nullptr;
     taskENTER_CRITICAL(&activityManagerSpinlock);
@@ -211,6 +205,7 @@ void ActivityManager::loop() {
 
         // Request an update to ensure the popped activity gets re-rendered
         if (pendingAction == PendingAction::None) {
+          mappedInput.suppressHeldReleases();
           requestUpdate();
         }
 
@@ -243,6 +238,7 @@ void ActivityManager::loop() {
       currentActivity = std::move(pendingActivity);
 
       lock.unlock();  // onEnter may acquire its own lock
+      mappedInput.suppressHeldReleases();
       currentActivity->onEnter();
 
       // onEnter may request another pending action, we will handle it in the next loop iteration

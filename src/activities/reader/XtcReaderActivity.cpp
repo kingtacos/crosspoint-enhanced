@@ -49,6 +49,13 @@ bool XtcReaderActivity::handleFormatInput() {
     return false;
   }
 
+  // Long-press Confirm triggers a manual full refresh (suppresses the release below).
+  if (mappedInput.wasLongPressed(MappedInputManager::Button::Confirm, ReaderUtils::BOOKMARK_HOLD_MS)) {
+    pagesUntilFullRefresh = 1;
+    requestUpdate();
+    return true;
+  }
+
   // Enter chapter selection activity on Confirm release or touch menu gesture
   const bool touchMenu = ReaderUtils::isTouchMenuGesture(renderer, mappedInput);
   if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) || touchMenu) {

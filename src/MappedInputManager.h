@@ -58,6 +58,9 @@ class MappedInputManager {
   // One-shot threshold event while the button is down; consumes its release.
   bool wasLongPressed(Button button, unsigned long thresholdMs) const;
   bool consumeSuppressedRelease() const;
+  // Suppress the release and long-press of any button currently held down so a
+  // wasPressed() screen transition cannot leak its finger-lift into the new screen.
+  void suppressHeldReleases() const;
   bool isPressed(Button button) const;
   bool hasTouch() const;
   bool wasScreenTapped(int& x, int& y) const;
@@ -126,6 +129,10 @@ class MappedInputManager {
   // or when button-only boards opt in, while the screen is currently INVERTED / LANDSCAPE_CCW.
   [[nodiscard]] bool isNavDirectionSwapped() const;
 
+  // Swallow the matching release edge of a button already acted on via wasPressed()
+  // so popping/replacing an activity cannot deliver a stray release to the parent screen.
+  void suppressNextRelease(Button button) const;
+
  private:
   HalGPIO& gpio;
   // Logical-to-physical button mapping depends on what the user is actually looking at: when the
@@ -149,7 +156,6 @@ class MappedInputManager {
   bool wasPowerConfirmClick() const;
 #endif
   void rememberTouchHeldTime() const;
-  void suppressNextRelease(Button button) const;
 
   mutable RemoteButtonInput remoteInput;
   mutable HomeButtonInput homeButtonInput;

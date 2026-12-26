@@ -1058,7 +1058,10 @@ void EpubReaderActivity::loop() {
       case CrossPointSettings::LP_MENU_READER_MENU:
       case CrossPointSettings::LP_MENU_DISABLED:
       default:
-        break;
+        forcedRefreshPending = true;
+        pagesUntilFullRefresh = 1;
+        requestUpdate();
+        return;
     }
   }
 
@@ -1507,7 +1510,7 @@ unsigned long EpubReaderActivity::confirmLongPressThreshold() const {
     case CrossPointSettings::LP_MENU_READER_MENU:
     case CrossPointSettings::LP_MENU_DISABLED:
     default:
-      return 0;
+      return ReaderUtils::BOOKMARK_HOLD_MS;
   }
 }
 
@@ -2349,9 +2352,10 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
   const bool pageHasImagesNeedingDecode = pageHasImages && page->hasImagesNeedingDecode();
   const bool manualRefreshPending = forcedRefreshPending;
   forcedRefreshPending = false;
-  // Always clean image pages with HALF_REFRESH so dark floor plans / photos
-  // never ghost onto the next image; overlap the HALF_REFRESH waveform with
-  // async grayscale plane rendering below so ~250-300 ms is hidden for free.
+  // Image pages use a clean async HALF_REFRESH base (overlapped with CPU
+  // grayscale rendering) so SSD1677's 4-level overlay waveform always lands
+  // factory-accurate shades with zero ghosting, while text pages after an image
+  // stay fast (~645 ms) because pagesUntilFullRefresh is reset cleanly afterward.
   const bool cleanImageBasePending =
       manualRefreshPending || pageHasImages || (pagesUntilFullRefresh <= 1);
   if (pageHasImages) {
@@ -2386,12 +2390,7 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     if (absoluteImageGrayscale || BoardConfig::isEegoA4()) renderStatusBar();
   };
 
-  if (pageHasImagesNeedingDecode) {
-    page->renderWithImagePlaceholders(renderer, fontId, orientedMarginLeft, orientedMarginTop);
-    renderStatusBar();
-    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
-    renderer.clearScreen();
-  }
+  (void)pageHasImagesNeedingDecode;
 
   if (preRenderedBw && nextPageCache_.bwBuf && renderer.getFrameBuffer()) {
     std::memcpy(renderer.getFrameBuffer(), nextPageCache_.bwBuf.get(), renderer.getBufferSize());
@@ -2400,6 +2399,10 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     page->render(renderer, fontId, orientedMarginLeft, orientedMarginTop);
     renderStatusBar();
   }
+  // Free the 48 KB next-page shadow buffer now that it has been consumed (or bypassed),
+  // so tiled grayscale plane buffers get maximum contiguous heap and never fall back to
+  // non-overlapping tiled-strip / 1-plane mode.
+  nextPageCache_.invalidate(/*freeBuf=*/true);
   const auto tBwRender = millis();
 
   if (absoluteImageGrayscale) {
@@ -2412,26 +2415,36 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
     LOG_DBG("ERS", "UC8279 image page: absolute quality waveform");
     pagesUntilFullRefresh = 1;
   } else if (pageHasImages) {
-    // Image pages use a clean HALF_REFRESH base to eliminate ghosting, fired
-    // asynchronously so the CPU renders grayscale planes in parallel while the
-    // panel cleans (~250-300 ms hidden for free).
-    const auto mode = cleanImageBasePending ? HalDisplay::HALF_REFRESH : HalDisplay::FAST_REFRESH;
+    // Use FAST_REFRESH (414 ms) as the base unless a clean refresh is due;
+    // manual long-press triggers a full clean waveform (FULL_REFRESH).
+    const auto mode = manualRefreshPending    ? HalDisplay::FULL_REFRESH
+                      : cleanImageBasePending ? HalDisplay::HALF_REFRESH
+                                              : HalDisplay::FAST_REFRESH;
     if (overlapRefresh) {
       renderer.displayBufferAsync(mode);
     } else {
       renderer.displayBuffer(mode);
     }
-    pagesUntilFullRefresh = 1;
+    if (cleanImageBasePending) {
+      pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
+    } else if (pagesUntilFullRefresh > 1) {
+      pagesUntilFullRefresh--;
+    }
   } else if (combinedGrayscaleBase) {
     // Stash the base without activating; displayGrayBuffer() below commits
     // base + grays as one waveform.
     ReaderUtils::displayBaseWithRefreshCycle(renderer, pagesUntilFullRefresh);
   } else if (needsAnyGrayscale) {
-    if (pagesUntilFullRefresh <= 1) {
-      // A cleanup refresh settles X3 correctly only when its grayscale
-      // preconditioning waveform runs before the gray planes are written.
-      renderer.displayBuffer(HalDisplay::HALF_REFRESH);
-      renderer.preconditionGrayscale();
+    if (manualRefreshPending || pagesUntilFullRefresh <= 1) {
+      const auto cleanMode = manualRefreshPending ? HalDisplay::FULL_REFRESH : HalDisplay::HALF_REFRESH;
+      if (overlapRefresh && !gpio.deviceIsX3()) {
+        renderer.displayBufferAsync(cleanMode);
+      } else {
+        // A cleanup refresh settles X3 correctly only when its grayscale
+        // preconditioning waveform runs before the gray planes are written.
+        renderer.displayBuffer(cleanMode);
+        renderer.preconditionGrayscale();
+      }
       pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
     } else if (overlapRefresh) {
       ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh, /*async=*/true);
@@ -2439,6 +2452,9 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
       renderer.displayGrayscaleBase(HalDisplay::FAST_REFRESH);
       pagesUntilFullRefresh--;
     }
+  } else if (manualRefreshPending) {
+    renderer.displayBuffer(HalDisplay::FULL_REFRESH);
+    pagesUntilFullRefresh = SETTINGS.getRefreshFrequency();
   } else {
     ReaderUtils::displayWithRefreshCycle(renderer, pagesUntilFullRefresh);
   }
@@ -2461,8 +2477,8 @@ void EpubReaderActivity::renderContents(std::unique_ptr<Page> page, const int or
       }
     };
 
-    constexpr size_t PLANE_BUF_HEADROOM = 60000;
-    constexpr size_t PLANE_BUF_MAX_ALLOC_RESERVE = 16 * 1024;
+    constexpr size_t PLANE_BUF_HEADROOM = 28000;
+    constexpr size_t PLANE_BUF_MAX_ALLOC_RESERVE = 8 * 1024;
     const auto planeBufFits = [planeBytes] {
       return ESP.getFreeHeap() >= planeBytes + PLANE_BUF_HEADROOM &&
              ESP.getMaxAllocHeap() >= planeBytes + PLANE_BUF_MAX_ALLOC_RESERVE;
@@ -2752,14 +2768,14 @@ void EpubReaderActivity::renderStatusBar() const {
     title = epub ? epub->getTitle() : "";
   }
 
+  std::string titleSuffix;
   if (note == bleturner::LinkNote::None && !automaticPageTurnActive && pageCount > currentPage) {
     const int minsLeft = std::max(1, static_cast<int>(std::lround((pageCount - currentPage) * (emaPageTurnMs / 60000.0f))));
-    const std::string eta = "~" + std::to_string(minsLeft) + "m";
-    title = title.empty() ? eta : (title + " · " + eta);
+    titleSuffix = "~" + std::to_string(minsLeft) + "m";
   }
 
   GUI.drawStatusBar(renderer, bookProgress, currentPage, pageCount, title, 0, textYOffset, true, currentPageBookmarked,
-                    section ? section->isBuilding() : false);
+                    section ? section->isBuilding() : false, titleSuffix);
 
   // Kindle/Kobo-style chapter tick marks along the book progress bar.
   if (epub && sb.showsProgressBar() && sb.progressBarMode == CrossPointSettings::STATUS_BAR_PROGRESS_BAR::BOOK_PROGRESS) {

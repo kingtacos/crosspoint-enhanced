@@ -61,6 +61,30 @@ class GfxRenderer {
   uint32_t frameBufferSize = HalDisplay::BUFFER_SIZE;
   std::vector<uint8_t*> bwBufferChunks;
   std::map<int, EpdFontFamily> fontMap;
+  // Immutable flat lookup table rebuilt only on insertFont/removeFont (zero
+  // mutable state during rendering, 100% thread-safe across main & render tasks).
+  struct FontCacheSlot {
+    int fontId = 0;
+    const EpdFontFamily* family = nullptr;
+  };
+  static constexpr uint8_t FONT_TABLE_CAP = 16;
+  FontCacheSlot fontTable_[FONT_TABLE_CAP]{};
+  uint8_t fontTableCount_ = 0;
+  void rebuildFontTable() {
+    fontTableCount_ = 0;
+    for (const auto& kv : fontMap) {
+      if (fontTableCount_ < FONT_TABLE_CAP) {
+        fontTable_[fontTableCount_++] = {kv.first, &kv.second};
+      }
+    }
+  }
+  const EpdFontFamily* findFontFamily(int fontId) const {
+    for (uint8_t i = 0; i < fontTableCount_; ++i) {
+      if (fontTable_[i].fontId == fontId) return fontTable_[i].family;
+    }
+    const auto it = fontMap.find(fontId);
+    return (it == fontMap.end()) ? nullptr : &it->second;
+  }
   // Mutable because ensureSdCardFontReady() is const (called from layout code
   // that holds a const GfxRenderer&) but triggers SD card reads and heap
   // allocation inside the SdCardFont objects. Same pragmatic compromise as
@@ -152,6 +176,7 @@ class GfxRenderer {
   // the underlying SdCardFont and forget the SD-side unregister.
   void removeFont(int fontId) {
     fontMap.erase(fontId);
+    rebuildFontTable();
     sdCardFonts_.erase(fontId);
     sdCardFontScales_.erase(fontId);
   }
@@ -249,6 +274,8 @@ class GfxRenderer {
   // a blocking refresh when fadingFix is enabled or the panel lacks deferral
   // support. See HalDisplay::displayBufferAsync for the baseline contract.
   void displayBufferAsync(HalDisplay::RefreshMode refreshMode = HalDisplay::FAST_REFRESH) const;
+  void displayBufferAsyncSynced(HalDisplay::RefreshMode refreshMode = HalDisplay::FAST_REFRESH) const;
+  void displayWindowAsync(int x, int y, int width, int height) const;
   void waitRefreshComplete() const;
   // True when displayBufferAsync() genuinely overlaps: panel defers and
   // fadingFix isn't forcing the blocking path. Callers can skip overlap

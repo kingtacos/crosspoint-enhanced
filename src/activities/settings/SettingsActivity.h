@@ -32,11 +32,13 @@ enum class SettingAction {
   Plugins,
   KeyboardLayouts,
   HomeButton,
+  UiLutTuner,
   About,
 };
 
 struct SettingInfo {
-  StrId nameId;
+  StrId nameId = StrId::STR_NONE_OPT;
+  const char* literalLabel = nullptr;
   SettingType type;
   uint8_t CrossPointSettings::* valuePtr = nullptr;
   std::vector<StrId> enumValues;

@@ -63,16 +63,23 @@ class FontDecompressor {
   PageSlot pageSlots[MAX_PAGE_SLOTS] = {};
   uint8_t pageSlotCount = 0;
 
-  // Hot group: last decompressed group (byte-aligned) for non-prewarmed fallback path.
-  // Kept in byte-aligned format; individual glyphs are compacted on demand into hotGlyphBuf.
+  // Multi-slot LRU of decompressed groups (byte-aligned) for non-prewarmed UI
+  // rendering. UI screens alternate between UI_10/UI_12 Regular & Bold on every
+  // frame; 4 slots prevent single-slot cache thrashing while staying tiny (~4-8 KB).
   // Nothrow high-water malloc buffers, NOT std::vector: getBitmap() runs on the render path,
   // and under -fno-exceptions a vector resize that hits OOM abort()s the firmware instead of
   // failing (field crash: hotGroup.resize() -> std::bad_alloc -> abort with ~11 KB free).
   // ensureCapacity() returns false on OOM so the caller can skip the glyph gracefully.
-  const EpdFontData* hotGroupFont = nullptr;
-  uint16_t hotGroupIndex = UINT16_MAX;
-  uint8_t* hotGroup = nullptr;  // owned; freed in freeHotGroup()/dtor
-  uint32_t hotGroupCapacity = 0;
+  static constexpr uint8_t HOT_GROUP_SLOTS = 4;
+  struct HotGroupSlot {
+    const EpdFontData* fontData = nullptr;
+    uint16_t groupIndex = UINT16_MAX;
+    uint8_t* buf = nullptr;  // owned; freed in freeHotGroup()/dtor
+    uint32_t capacity = 0;
+    uint32_t lastUsed = 0;
+  };
+  HotGroupSlot hotGroups[HOT_GROUP_SLOTS] = {};
+  uint32_t hotGroupClock = 0;
 
   // Scratch buffer for compacting a single glyph from the hot group.
   // Valid until the next getBitmap() call. Same ownership/OOM contract as hotGroup.

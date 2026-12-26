@@ -10,18 +10,24 @@ inline const uint8_t bayer4x4[4][4] = {
     {15, 7, 13, 5},
 };
 
-// Apply Bayer dithering and quantize to 4 levels (0-3)
-// Stateless - works correctly with any pixel processing order
+// Centered 4x4 Bayer offsets in [-40, +40] for 4-level {0, 85, 170, 255} quantization.
+// Computed as ((bayer * 2 - 15) * 85) >> 5 so the distribution is zero-mean.
+inline constexpr int8_t bayer4x4Offset[4][4] = {
+    {-40, 2, -30, 13},
+    {23, -19, 34, -8},
+    {-24, 18, -35, 7},
+    {39, -3, 29, -14},
+};
+
+// Exact 4-level quantizer for {0, 85, 170, 255} with true midpoints (43, 128, 213).
+inline uint8_t quantize4Level(int gray) {
+  if (gray <= 0) return 0;
+  if (gray >= 255) return 3;
+  return static_cast<uint8_t>((gray * 3 + 128) >> 8);
+}
+
+// Apply centered Bayer dithering and quantize to 4 levels (0-3).
+// Stateless — safe for upscaling and OOM fallback paths.
 inline uint8_t applyBayerDither4Level(uint8_t gray, int x, int y) {
-  int bayer = bayer4x4[y & 3][x & 3];
-  int dither = (bayer - 8) * 5;  // Scale to +/-40 (half of quantization step 85)
-
-  int adjusted = gray + dither;
-  if (adjusted < 0) adjusted = 0;
-  if (adjusted > 255) adjusted = 255;
-
-  if (adjusted < 64) return 0;
-  if (adjusted < 128) return 1;
-  if (adjusted < 192) return 2;
-  return 3;
+  return quantize4Level(static_cast<int>(gray) + bayer4x4Offset[y & 3][x & 3]);
 }

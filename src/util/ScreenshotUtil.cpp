@@ -86,6 +86,9 @@ void ScreenshotUtil::takeScreenshot(GfxRenderer& renderer) {
     return;
   }
 
+  // Drain any in-flight async UI refresh before reading/mutating the framebuffer.
+  renderer.waitRefreshComplete();
+
   // Display a border around the screen to indicate a screenshot was taken
   if (renderer.storeBwBuffer()) {
     int marginTop, marginRight, marginBottom, marginLeft;

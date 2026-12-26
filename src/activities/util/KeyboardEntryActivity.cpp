@@ -1320,16 +1320,16 @@ void KeyboardEntryActivity::render(RenderLock&&) {
           std::min(renderer.getScreenWidth(), std::max<int>(lastSelectedKeyRect.right(), curSelKeyRect.right()) + 4);
       const int ub =
           std::min(renderer.getScreenHeight(), std::max<int>(lastSelectedKeyRect.bottom(), curSelKeyRect.bottom()) + 4);
-      renderer.displayWindow(ux, uy, std::max(0, ur - ux), std::max(0, ub - uy));
+      renderer.displayWindowAsync(ux, uy, std::max(0, ur - ux), std::max(0, ub - uy));
     } else {
-      renderer.displayWindow(0, kbRect.y, renderer.getScreenWidth(),
-                             std::max(0, renderer.getScreenHeight() - kbRect.y));
+      renderer.displayWindowAsync(0, kbRect.y, renderer.getScreenWidth(),
+                                  std::max(0, renderer.getScreenHeight() - kbRect.y));
     }
   } else if (textOnlyChange) {
     const int inputWinH = std::min(renderer.getScreenHeight(), underlineBottom + 4);
-    renderer.displayWindow(0, 0, renderer.getScreenWidth(), std::max(0, inputWinH));
+    renderer.displayWindowAsync(0, 0, renderer.getScreenWidth(), std::max(0, inputWinH));
   } else {
-    renderer.displayBuffer();
+    renderer.displayBufferAsyncSynced();
   }
   firstRenderDone = true;
   lastRenderedTextHash = textHash;

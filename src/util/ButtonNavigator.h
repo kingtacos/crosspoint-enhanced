@@ -18,7 +18,7 @@ class ButtonNavigator final {
   [[nodiscard]] bool shouldNavigateContinuously() const;
 
  public:
-  explicit ButtonNavigator(const uint16_t continuousIntervalMs = 500, const uint16_t continuousStartMs = 500)
+  explicit ButtonNavigator(const uint16_t continuousIntervalMs = 220, const uint16_t continuousStartMs = 320)
       : continuousStartMs(continuousStartMs), continuousIntervalMs(continuousIntervalMs) {}
 
   static void setMappedInputManager(const MappedInputManager& mappedInputManager) { mappedInput = &mappedInputManager; }

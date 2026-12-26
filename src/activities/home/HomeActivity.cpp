@@ -1,5 +1,7 @@
 #include "HomeActivity.h"
 
+#include <HalGPIO.h>
+
 #include <Bitmap.h>
 #include <Epub.h>
 #include <FsHelpers.h>
@@ -227,6 +229,113 @@ void HomeActivity::loadRecentCovers(int coverHeight) {
 
   recentsLoaded = true;
   recentsLoading = false;
+}
+
+void HomeActivity::stepRecentCoverLoad() {
+  if (recentsLoaded.load(std::memory_order_acquire)) return;
+  while (true) {
+    size_t idx = 0;
+    int thumbHeight = 0;
+    bool isGrid = false;
+    std::string bookPath;
+    std::string bookTitle;
+    std::string bookAuthor;
+    std::string existingCoverPath;
+    {
+      RenderLock lock(*this);
+      if (recentsLoaded.load(std::memory_order_acquire) || pendingCoverHeight <= 0) return;
+      if (nextCoverIndex >= recentBooks.size()) {
+        recentsLoaded.store(true, std::memory_order_release);
+        recentsLoading = false;
+        return;
+      }
+      idx = nextCoverIndex++;
+      isGrid = (coverGridUi != nullptr);
+      thumbHeight = isGrid ? coverGridUi->thumbHeightFor() : pendingCoverHeight;
+      bookPath = recentBooks[idx].path;
+      bookTitle = recentBooks[idx].title;
+      bookAuthor = recentBooks[idx].author;
+      existingCoverPath = recentBooks[idx].coverBmpPath;
+    }
+
+    if (!existingCoverPath.empty() &&
+        Storage.exists(UITheme::getCoverThumbPath(existingCoverPath, thumbHeight).c_str())) {
+      continue;
+    }
+
+    // Generate at most ONE missing cover thumbnail per idle loop tick, completely
+    // off RenderLock so button input and UI transitions are never frozen.
+    std::string resolvedCoverPath = existingCoverPath;
+    bool generated = false;
+    bool clearPath = false;
+    if (isGrid) {
+      if (FsHelpers::hasReflowableBookExtension(bookPath)) {
+        auto epub = makeUniqueNoThrow<Epub>(bookPath, "/.crosspoint");
+        if (epub) {
+          resolvedCoverPath = epub->getThumbBmpPath();
+          if (Storage.exists(epub->getThumbBmpPath(thumbHeight).c_str())) {
+            generated = true;
+          } else if (epub->generateThumbBmpFromSource(thumbHeight)) {
+            generated = true;
+          } else {
+            clearPath = true;
+          }
+        }
+      } else if (FsHelpers::hasXtcExtension(bookPath)) {
+        auto xtc = makeUniqueNoThrow<Xtc>(bookPath, "/.crosspoint");
+        if (xtc) {
+          resolvedCoverPath = xtc->getThumbBmpPath();
+          if (Storage.exists(xtc->getThumbBmpPath(thumbHeight).c_str())) {
+            generated = true;
+          } else if (xtc->load() && xtc->generateThumbBmp(thumbHeight)) {
+            generated = true;
+          } else {
+            clearPath = true;
+          }
+        }
+      } else {
+        clearPath = true;
+      }
+    } else if (!existingCoverPath.empty()) {
+      if (FsHelpers::hasReflowableBookExtension(bookPath)) {
+        Epub epub(bookPath, "/.crosspoint");
+        epub.load(false, true);
+        if (epub.generateThumbBmp(thumbHeight)) {
+          generated = true;
+        } else {
+          RECENT_BOOKS.updateBook(bookPath, bookTitle, bookAuthor, "");
+          clearPath = true;
+        }
+      } else if (FsHelpers::hasXtcExtension(bookPath)) {
+        Xtc xtc(bookPath, "/.crosspoint");
+        if (xtc.load()) {
+          if (xtc.generateThumbBmp(thumbHeight)) {
+            generated = true;
+          } else {
+            RECENT_BOOKS.updateBook(bookPath, bookTitle, bookAuthor, "");
+            clearPath = true;
+          }
+        }
+      }
+    }
+
+    {
+      RenderLock lock(*this);
+      if (idx < recentBooks.size()) {
+        if (clearPath) {
+          recentBooks[idx].coverBmpPath.clear();
+        } else {
+          recentBooks[idx].coverBmpPath = std::move(resolvedCoverPath);
+        }
+      }
+      coverRendered = false;
+      if (coverGridUi) coverGridUi->refreshCoverPaths();
+    }
+    if (generated || clearPath) {
+      requestUpdate();
+    }
+    return;  // Yield back to main loop for input polling before the next cover.
+  }
 }
 
 void HomeActivity::onEnter() {
@@ -475,6 +584,12 @@ void HomeActivity::loop() {
 
   if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
     activateSelection();
+    return;
+  }
+
+  // Generate any missing cover thumbnails incrementally off RenderLock when idle.
+  if (firstRenderDone && !recentsLoaded && !gpio.rawInputActive()) {
+    stepRecentCoverLoad();
   }
 }
 
@@ -490,6 +605,16 @@ void HomeActivity::render(RenderLock&&) {
     const int base = static_cast<int>(recentBooks.size());
     const bool dockOnlyChange =
         firstRenderDone && lastRenderedSelector >= base && selectorIndex >= base && coverGridUi->dockTopY() > 0;
+    const bool coverOnlyChange = firstRenderDone && recentsLoaded && lastRenderedSelector >= 0 &&
+                                 lastRenderedSelector < base && selectorIndex >= 0 && selectorIndex < base &&
+                                 lastRenderedSelector != selectorIndex;
+    freeink::ui::Rect coverDirtyRect{};
+    if (coverOnlyChange && coverGridUi->updateCoverSelectionOnly(lastRenderedSelector, selectorIndex, coverDirtyRect)) {
+      // Border-only tile selection move: zero clearScreen, zero SD/BMP reads.
+      lastRenderedSelector = selectorIndex;
+      renderer.displayWindowAsync(coverDirtyRect.x, coverDirtyRect.y, coverDirtyRect.width, coverDirtyRect.height);
+      return;
+    }
     coverGridUi->setSelection(selectorIndex);
     if (dockOnlyChange) {
       coverGridUi->setDockOnlyPass(true);
@@ -508,9 +633,9 @@ void HomeActivity::render(RenderLock&&) {
     if (dockOnlyChange) {
       // Hardware partial-window refresh of ONLY the bottom dock + tab label (zero cover redraw / SD reads).
       const int dockY = coverGridUi->dockTopY();
-      renderer.displayWindow(0, dockY, pageWidth, std::max(0, pageHeight - dockY));
+      renderer.displayWindowAsync(0, dockY, pageWidth, std::max(0, pageHeight - dockY));
     } else {
-      renderer.displayBuffer(HalDisplay::FAST_REFRESH);
+      renderer.displayBufferAsyncSynced(HalDisplay::FAST_REFRESH);
     }
     // Slot heights are recorded during the draw above; a change (first layout
     // pass, orientation switch) means the paths must point at those sizes and
@@ -520,9 +645,10 @@ void HomeActivity::render(RenderLock&&) {
     if (coverSpecChanged) {
       coverGridUi->refreshCoverPaths();
       recentsLoaded = false;
+      nextCoverIndex = 0;
     }
     // Check if every recent book's cover thumb is already cached on SD so we
-    // don't waste 1-2 extra e-ink refreshes on every Home visit.
+    // don't waste extra e-ink refreshes on every Home visit.
     auto allGridCoversCached = [&]() {
       const int h = coverGridUi->thumbHeightFor();
       for (const auto& book : recentBooks) {
@@ -532,42 +658,15 @@ void HomeActivity::render(RenderLock&&) {
       return true;
     };
     if (!firstRenderDone) {
-      firstRenderDone = true;
+      pendingCoverHeight = coverGridUi->thumbHeightFor();
+      nextCoverIndex = 0;
       if (allGridCoversCached()) {
         recentsLoaded = true;
-      } else {
-        requestUpdate();
       }
-    } else if (!recentsLoaded && !recentsLoading) {
-      loadRecentCovers(CoverGridHomeUi::THUMB_HEIGHT);
-      coverGridUi->refreshCoverPaths();
-      requestUpdate();
+      firstRenderDone = true;
     }
     return;
   }
-  renderer.clearScreen();
-  bool bufferRestored = coverRendered && coverBufferStored && restoreCoverBuffer();
-
-  // Band spans topPadding..homeTopPadding: the cover tile starts at the fixed
-  // homeTopPadding, so the height must shrink by topPadding or the band (and a
-  // centered title, e.g. RoundedRaff's book title) sinks into the tile.
-  // Home is the stack root: no back button in its header.
-  GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.homeTopPadding - metrics.topPadding},
-                 metrics.homeContinueReadingInMenu && !recentBooks.empty() ? recentBooks[0].title.c_str() : nullptr,
-                 nullptr, false);
-
-  // Record the tile rect so storeCoverBuffer (called from the theme) knows
-  // which sub-region of the framebuffer to snapshot. ~16 KB in Portrait
-  // instead of the 48 KB full framebuffer the previous bind captured.
-  coverRectX = content.x;
-  coverRectY = metrics.homeTopPadding;
-  coverRectW = content.width;
-  coverRectH = metrics.homeCoverTileHeight;
-
-  GUI.drawRecentBookCover(renderer, Rect{content.x, metrics.homeTopPadding, content.width, metrics.homeCoverTileHeight},
-                          recentBooks, selectorIndex, coverRendered, coverBufferStored, bufferRestored,
-                          std::bind(&HomeActivity::storeCoverBuffer, this));
-
   // Build menu items dynamically: Library first, Open Library second.
   std::vector<const char*> menuItems = {tr(STR_LIBRARY)};
   std::vector<UIIcon> menuIcons = {Library};
@@ -595,11 +694,70 @@ void HomeActivity::render(RenderLock&&) {
   }
 
   const int menuY = metrics.homeTopPadding + metrics.homeCoverTileHeight + metrics.homeMenuTopOffset;
+  const int menuH = std::max(0, pageHeight - menuY - metrics.buttonHintsHeight);
+  const int menuBaseIndex = metrics.homeContinueReadingInMenu ? 0 : static_cast<int>(recentBooks.size());
+  const int rowH = GUI.getMenuRowHeight(renderer);
+  const int rowPitch = rowH + metrics.menuSpacing;
+  const int pageItems = std::max(1, rowPitch > 0 ? menuH / rowPitch : 1);
+  const int prevRow = lastRenderedSelector - menuBaseIndex;
+  const int curRow = selectorIndex - menuBaseIndex;
+  const bool sameMenuPage = prevRow >= 0 && curRow >= 0 && (prevRow / pageItems) == (curRow / pageItems);
+  // Only RoundedRaff (homeContinueReadingInMenu) starts row 0 flush at menuY;
+  // BaseTheme/Classic offsets rows by +verticalSpacing.
+  const int rowTopOffset = metrics.homeContinueReadingInMenu ? 0 : metrics.verticalSpacing;
+  const bool menuOnlyMove = firstRenderDone.load(std::memory_order_acquire) &&
+                            recentsLoaded.load(std::memory_order_acquire) && lastRenderedSelector >= menuBaseIndex &&
+                            selectorIndex >= menuBaseIndex && lastRenderedSelector != selectorIndex && sameMenuPage;
+
+  if (menuOnlyMove) {
+    // Fast path for classic/RoundedRaff Home menu navigation: skip clearScreen,
+    // cover buffer restore, header, dithered cover frame, and button hints.
+    // Clear and clip strictly to the 2 changed menu rows, then async-window them.
+    const int pageStart = (curRow / pageItems) * pageItems;
+    const int minVis = std::min(prevRow - pageStart, curRow - pageStart);
+    const int maxVis = std::max(prevRow - pageStart, curRow - pageStart);
+    const int winTop = std::max(menuY, menuY + rowTopOffset + minVis * rowPitch - 2);
+    const int winBot =
+        std::min(pageHeight - metrics.buttonHintsHeight, menuY + rowTopOffset + maxVis * rowPitch + rowH + 2);
+    const int winH = std::max(0, winBot - winTop);
+    const auto savedClip = renderer.getClipRect();
+    renderer.fillRect(0, winTop, pageWidth, winH, false);
+    renderer.setClipRect(0, winTop, pageWidth, winH);
+    GUI.drawButtonMenu(
+        renderer, Rect{content.x, menuY, content.width, menuH}, static_cast<int>(menuItems.size()), curRow,
+        [&menuItems](int index) { return std::string(menuItems[index]); },
+        [&menuIcons](int index) { return menuIcons[index]; });
+    renderer.setClipRect(savedClip[0], savedClip[1], savedClip[2], savedClip[3]);
+    lastRenderedSelector = selectorIndex;
+    renderer.displayWindowAsync(0, winTop, pageWidth, winH);
+    return;
+  }
+
+  renderer.clearScreen();
+  bool bufferRestored = coverRendered && coverBufferStored && restoreCoverBuffer();
+
+  // Band spans topPadding..homeTopPadding: the cover tile starts at the fixed
+  // homeTopPadding, so the height must shrink by topPadding or the band (and a
+  // centered title, e.g. RoundedRaff's book title) sinks into the tile.
+  // Home is the stack root: no back button in its header.
+  GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.homeTopPadding - metrics.topPadding},
+                 metrics.homeContinueReadingInMenu && !recentBooks.empty() ? recentBooks[0].title.c_str() : nullptr,
+                 nullptr, false);
+
+  // Record the tile rect so storeCoverBuffer (called from the theme) knows
+  // which sub-region of the framebuffer to snapshot. ~16 KB in Portrait
+  // instead of the 48 KB full framebuffer the previous bind captured.
+  coverRectX = content.x;
+  coverRectY = metrics.homeTopPadding;
+  coverRectW = content.width;
+  coverRectH = metrics.homeCoverTileHeight;
+
+  GUI.drawRecentBookCover(renderer, Rect{content.x, metrics.homeTopPadding, content.width, metrics.homeCoverTileHeight},
+                          recentBooks, selectorIndex, coverRendered, coverBufferStored, bufferRestored,
+                          std::bind(&HomeActivity::storeCoverBuffer, this));
+
   GUI.drawButtonMenu(
-      renderer,
-      Rect{content.x, menuY, content.width, std::max(0, pageHeight - menuY - metrics.buttonHintsHeight)},
-      static_cast<int>(menuItems.size()),
-      metrics.homeContinueReadingInMenu ? selectorIndex : selectorIndex - recentBooks.size(),
+      renderer, Rect{content.x, menuY, content.width, menuH}, static_cast<int>(menuItems.size()), curRow,
       [&menuItems](int index) { return std::string(menuItems[index]); },
       [&menuIcons](int index) { return menuIcons[index]; });
 
@@ -607,29 +765,14 @@ void HomeActivity::render(RenderLock&&) {
                                             tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 
-  const int menuBaseIndex = metrics.homeContinueReadingInMenu ? 0 : static_cast<int>(recentBooks.size());
-  const bool menuOnlyMove = firstRenderDone && recentsLoaded && lastRenderedSelector >= menuBaseIndex &&
-                            selectorIndex >= menuBaseIndex && lastRenderedSelector != selectorIndex;
-  if (menuOnlyMove) {
-    // Hardware partial-window refresh of only the 2 changed menu rows so the top book cover never flickers.
-    const int rowH = GUI.getMenuRowHeight(renderer);
-    const int rowPitch = rowH + metrics.menuSpacing;
-    const int prevRow = lastRenderedSelector - menuBaseIndex;
-    const int curRow = selectorIndex - menuBaseIndex;
-    const int minRow = std::min(prevRow, curRow);
-    const int maxRow = std::max(prevRow, curRow);
-    const int winTop = std::max(0, menuY + minRow * rowPitch - 4);
-    const int winBot = std::min(pageHeight, menuY + maxRow * rowPitch + rowH + 4);
-    renderer.displayWindow(0, winTop, pageWidth, std::max(0, winBot - winTop));
-  } else {
-    renderer.displayBuffer(HalDisplay::FAST_REFRESH);
-  }
+  renderer.displayBufferAsyncSynced(HalDisplay::FAST_REFRESH);
   lastRenderedSelector = selectorIndex;
 
   if (!firstRenderDone) {
-    firstRenderDone = true;
     const int themeThumbHeight = GUI.homeCoverThumbHeight(renderer);
     const int h = themeThumbHeight > 0 ? themeThumbHeight : metrics.homeCoverHeight;
+    pendingCoverHeight = h;
+    nextCoverIndex = 0;
     bool allCached = true;
     for (const auto& book : recentBooks) {
       if (!book.coverBmpPath.empty() && !Storage.exists(UITheme::getCoverThumbPath(book.coverBmpPath, h).c_str())) {
@@ -639,13 +782,8 @@ void HomeActivity::render(RenderLock&&) {
     }
     if (allCached) {
       recentsLoaded = true;
-    } else {
-      requestUpdate();
     }
-  } else if (!recentsLoaded && !recentsLoading) {
-    recentsLoading = true;
-    const int themeThumbHeight = GUI.homeCoverThumbHeight(renderer);
-    loadRecentCovers(themeThumbHeight > 0 ? themeThumbHeight : metrics.homeCoverHeight);
+    firstRenderDone = true;
   }
 }
 

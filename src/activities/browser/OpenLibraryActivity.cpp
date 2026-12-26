@@ -51,20 +51,20 @@ constexpr ShelfDef SHELVES[] = {
     {"Trending today", "http://openlibrary.org/trending/daily.json?limit=15"},
     {"Trending this week", "http://openlibrary.org/trending/weekly.json?limit=15"},
     {"Fiction",
-     "http://openlibrary.org/search.json?subject=fiction&sort=readinglog&limit=15"
-     "&fields=title,author_name,first_publish_year,key"},
+     "http://openlibrary.org/search.json?subject=fiction&sort=readinglog&language=eng&lang=en&limit=15"
+     "&fields=title,author_name,first_publish_year,key,editions,editions.title"},
     {"Sci-Fi & Fantasy",
-     "http://openlibrary.org/search.json?subject=science_fiction&sort=readinglog&limit=15"
-     "&fields=title,author_name,first_publish_year,key"},
+     "http://openlibrary.org/search.json?subject=science_fiction&sort=readinglog&language=eng&lang=en&limit=15"
+     "&fields=title,author_name,first_publish_year,key,editions,editions.title"},
     {"Non-fiction",
-     "http://openlibrary.org/search.json?subject=nonfiction&sort=readinglog&limit=15"
-     "&fields=title,author_name,first_publish_year,key"},
+     "http://openlibrary.org/search.json?subject=nonfiction&sort=readinglog&language=eng&lang=en&limit=15"
+     "&fields=title,author_name,first_publish_year,key,editions,editions.title"},
     {"History",
-     "http://openlibrary.org/search.json?subject=history&sort=readinglog&limit=15"
-     "&fields=title,author_name,first_publish_year,key"},
+     "http://openlibrary.org/search.json?subject=history&sort=readinglog&language=eng&lang=en&limit=15"
+     "&fields=title,author_name,first_publish_year,key,editions,editions.title"},
     {"Mystery & Thriller",
-     "http://openlibrary.org/search.json?subject=mystery&sort=readinglog&limit=15"
-     "&fields=title,author_name,first_publish_year,key"},
+     "http://openlibrary.org/search.json?subject=mystery&sort=readinglog&language=eng&lang=en&limit=15"
+     "&fields=title,author_name,first_publish_year,key,editions,editions.title"},
 };
 
 std::string urlEncode(const std::string& input) {
@@ -184,6 +184,37 @@ void ensureCacheDir() {
 
 // ---- Streaming Open Library JSON parser -------------------------------------
 
+// True if UTF-8 string contains non-Latin script (CJK, Kana, Hangul, Arabic, Cyrillic, etc.)
+// that the built-in Latin UI font renders as replacement boxes.
+bool hasNonLatinScript(const std::string& s) {
+  const size_t n = s.size();
+  for (size_t i = 0; i < n;) {
+    const uint8_t b0 = static_cast<uint8_t>(s[i]);
+    if (b0 < 0x80) {
+      ++i;
+      continue;
+    }
+    uint32_t cp = 0;
+    size_t adv = 1;
+    if ((b0 & 0xE0) == 0xC0 && i + 1 < n) {
+      cp = ((b0 & 0x1F) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3F);
+      adv = 2;
+    } else if ((b0 & 0xF0) == 0xE0 && i + 2 < n) {
+      cp = ((b0 & 0x0F) << 12) | ((static_cast<uint8_t>(s[i + 1]) & 0x3F) << 6) |
+           (static_cast<uint8_t>(s[i + 2]) & 0x3F);
+      adv = 3;
+    } else if ((b0 & 0xF8) == 0xF0 && i + 3 < n) {
+      cp = ((b0 & 0x07) << 18) | ((static_cast<uint8_t>(s[i + 1]) & 0x3F) << 12) |
+           ((static_cast<uint8_t>(s[i + 2]) & 0x3F) << 6) | (static_cast<uint8_t>(s[i + 3]) & 0x3F);
+      adv = 4;
+    }
+    // Allow Latin / Latin Extended (<= 0x024F) and General Punctuation (0x2000..0x206F).
+    if (cp > 0x024F && !(cp >= 0x2000 && cp <= 0x206F)) return true;
+    i += adv;
+  }
+  return false;
+}
+
 struct OlParseCtx {
   std::vector<OpenLibraryActivity::Book>* out = nullptr;
   size_t maxBooks = 15;
@@ -191,8 +222,11 @@ struct OlParseCtx {
   int itemsArrayDepth = -1;
   bool inBookObj = false;
   int authorArrayDepth = -1;
+  int editionsObjDepth = -1;
+  int editionsDocsDepth = -1;
   bool done = false;
   std::string currentKey;
+  std::string editionTitle;
   OpenLibraryActivity::Book cur;
 
   static void onKey(void* v, const char* key, size_t len) {
@@ -204,11 +238,25 @@ struct OlParseCtx {
     if (c->itemsArrayDepth > 0 && c->depth == c->itemsArrayDepth + 1 && !c->inBookObj) {
       c->inBookObj = true;
       c->cur = {};
+      c->editionTitle.clear();
+      c->editionsObjDepth = -1;
+      c->editionsDocsDepth = -1;
+    } else if (c->inBookObj && c->depth == c->itemsArrayDepth + 2 && c->currentKey == "editions") {
+      c->editionsObjDepth = c->depth;
     }
   }
   static void onObjectEnd(void* v) {
     auto* c = static_cast<OlParseCtx*>(v);
+    if (c->depth == c->editionsObjDepth) {
+      c->editionsObjDepth = -1;
+      c->editionsDocsDepth = -1;
+    }
     if (c->inBookObj && c->depth == c->itemsArrayDepth + 1) {
+      // Prefer the English edition title when the work title is non-Latin (e.g. 変な絵 -> Strange Pictures).
+      if (!c->editionTitle.empty() &&
+          (c->cur.title.empty() || (hasNonLatinScript(c->cur.title) && !hasNonLatinScript(c->editionTitle)))) {
+        c->cur.title = std::move(c->editionTitle);
+      }
       if (!c->cur.title.empty() && c->out->size() < c->maxBooks) {
         c->cur.subtitle = c->cur.author;
         if (!c->cur.year.empty()) {
@@ -229,6 +277,8 @@ struct OlParseCtx {
       c->itemsArrayDepth = c->depth;
     } else if (c->inBookObj && c->depth == c->itemsArrayDepth + 2 && c->currentKey == "author_name") {
       c->authorArrayDepth = c->depth;
+    } else if (c->editionsObjDepth > 0 && c->depth == c->editionsObjDepth + 1 && c->currentKey == "docs") {
+      c->editionsDocsDepth = c->depth;
     }
   }
   static void onArrayEnd(void* v) {
@@ -238,6 +288,7 @@ struct OlParseCtx {
       c->done = true;
     }
     if (c->depth == c->authorArrayDepth) c->authorArrayDepth = -1;
+    if (c->depth == c->editionsDocsDepth) c->editionsDocsDepth = -1;
     --c->depth;
   }
   static void onString(void* v, const char* val, size_t len) {
@@ -249,6 +300,9 @@ struct OlParseCtx {
       c->cur.workKey.assign(val, std::min<size_t>(len, 48));
     } else if (c->depth == c->authorArrayDepth && c->cur.author.empty()) {
       c->cur.author.assign(val, std::min<size_t>(len, 80));
+    } else if (c->editionsDocsDepth > 0 && c->depth == c->editionsDocsDepth + 1 && c->currentKey == "title" &&
+               c->editionTitle.empty()) {
+      c->editionTitle.assign(val, std::min<size_t>(len, 140));
     }
   }
   static void onNumber(void* v, const char* val, size_t len) {
@@ -613,13 +667,42 @@ void OpenLibraryActivity::rebuildBookRows(const bool checkStorage) {
   if (checkStorage || savedRows.size() != books.size()) {
     savedRows.assign(books.size(), 0);
   }
+  // Single directory scan instead of N sequential Storage.exists() SD lookups.
+  // Lowercase-normalize filenames to match FAT32 case-insensitive Storage.exists().
+  auto toLowerAscii = [](std::string s) {
+    for (char& c : s) {
+      if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+  };
+  std::vector<std::string> existingFiles;
+  if (checkStorage && !books.empty()) {
+    const char* folder = SETTINGS.opdsDownloadFolder;
+    const char* dirPath = (folder && folder[0] != '\0') ? folder : "/";
+    HalFile dir = Storage.open(dirPath);
+    if (dir && dir.isDirectory()) {
+      dir.rewindDirectory();
+      char nameBuf[256];
+      for (HalFile f = dir.openNextFile(); f; f = dir.openNextFile()) {
+        if (!f.isDirectory()) {
+          f.getName(nameBuf, sizeof(nameBuf));
+          if (nameBuf[0] != '\0') existingFiles.emplace_back(toLowerAscii(nameBuf));
+        }
+        f.close();
+      }
+      dir.close();
+      std::sort(existingFiles.begin(), existingFiles.end());
+    }
+  }
+  const auto fmt = static_cast<OpdsFilenameFormat>(SETTINGS.opdsFilenameFormat);
   for (size_t i = 0; i < books.size(); ++i) {
     const auto& b = books[i];
     fui::ListItem item;
     item.label = b.title.c_str();
     if (!b.subtitle.empty()) item.subtitle = b.subtitle.c_str();
-    if (checkStorage) {
-      if (Storage.exists(bookPath(b).c_str())) {
+    if (checkStorage && !existingFiles.empty()) {
+      const std::string fname = toLowerAscii(opdsBookFilename(b.author, b.title, fmt));
+      if (std::binary_search(existingFiles.begin(), existingFiles.end(), fname)) {
         savedRows[i] = 1;
       }
     }
@@ -1016,7 +1099,7 @@ void OpenLibraryActivity::activateIndex(const int index) {
   if (hasOnlineSearchRow && index == static_cast<int>(books.size())) {
     hasOnlineSearchRow = false;
     std::string url = "http://openlibrary.org/search.json?q=" + urlEncode(searchQuery) +
-                      "&limit=15&fields=title,author_name,first_publish_year,key";
+                      "&language=eng&lang=en&limit=15&fields=title,author_name,first_publish_year,key,editions,editions.title";
     fetchOpenLibraryList("\"" + searchQuery + "\"", url);
     return;
   }
@@ -1068,7 +1151,7 @@ void OpenLibraryActivity::performSearch(const std::string& query) {
         view = View::BOOKS;
         currentTitle = "\"" + query + "\"";
         currentUrl = "http://openlibrary.org/search.json?q=" + urlEncode(query) +
-                     "&limit=15&fields=title,author_name,first_publish_year,key";
+                     "&language=eng&lang=en&limit=15&fields=title,author_name,first_publish_year,key,editions,editions.title";
         hasOnlineSearchRow = true;
         books = std::move(found);
         rebuildBookRows();
@@ -1081,9 +1164,9 @@ void OpenLibraryActivity::performSearch(const std::string& query) {
   }
 
   hasOnlineSearchRow = false;
-  // Plain HTTP (~300ms, zero TLS handshake) + minimal fields (~1.3 KB total).
+  // Plain HTTP (~300ms, zero TLS handshake) + minimal fields + English edition titles.
   std::string url = "http://openlibrary.org/search.json?q=" + urlEncode(query) +
-                    "&limit=15&fields=title,author_name,first_publish_year,key";
+                    "&language=eng&lang=en&limit=15&fields=title,author_name,first_publish_year,key,editions,editions.title";
   fetchOpenLibraryList("\"" + query + "\"", url);
 }
 

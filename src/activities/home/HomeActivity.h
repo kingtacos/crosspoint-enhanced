@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <functional>
 #include <vector>
 
@@ -16,8 +17,10 @@ class HomeActivity final : public Activity {
   int selectorIndex = 0;
   int lastRenderedSelector = -1;
   bool recentsLoading = false;
-  bool recentsLoaded = false;
-  bool firstRenderDone = false;
+  std::atomic<bool> recentsLoaded{false};
+  std::atomic<bool> firstRenderDone{false};
+  size_t nextCoverIndex = 0;
+  int pendingCoverHeight = 0;
   bool hasOpdsServers = false;
   bool hasPlugins = false;
   // An OPDS catalog named "Anna's Archive" is saved: show it as its own app.
@@ -86,6 +89,7 @@ class HomeActivity final : public Activity {
   void freeCoverBuffer();     // Free the stored cover buffer
   void loadRecentBooks(int maxBooks);
   void loadRecentCovers(int coverHeight);
+  void stepRecentCoverLoad();
   void fillCoverGridFromLibrary();
   void resolveGridCoverPaths();
   void loadGridCover(RecentBook& book, int height, bool& showingLoading, Rect& popupRect);

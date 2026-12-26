@@ -6,6 +6,7 @@
 #include <Logging.h>
 #include <Memory.h>
 #include <PNGdec.h>
+#include <SpecialistRowPipeline.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -44,8 +45,42 @@ struct PngContext {
 
   uint8_t* grayLineBuffer{nullptr};
   uint8_t* alphaLineBuffer{nullptr};
+  std::unique_ptr<SpecialistRowPipeline> specialist;
+  DirectPixelWriter specialistPw;
   uint32_t lastYieldMs{0};  // throttle state for yieldDuringDecode()
 };
+
+bool pngSpecialistEmitRow(void* user, int dstY, const uint8_t* levels, int outW) {
+  auto* ctx = reinterpret_cast<PngContext*>(user);
+  if (!ctx || !ctx->config || !ctx->renderer) return false;
+  const int outY = ctx->config->y + dstY;
+  const bool inScreenY = (outY >= 0 && outY < ctx->screenHeight);
+  if (inScreenY) ctx->specialistPw.beginRow(outY);
+
+  bool caching = ctx->caching;
+  DirectCacheWriter cw;
+  if (caching) {
+    if (!ctx->cache.advanceTo(dstY)) {
+      caching = false;
+      ctx->caching = false;
+    } else {
+      cw.init(ctx->cache.buffer, ctx->cache.bytesPerRow, ctx->cache.bandRows, ctx->cache.originX);
+      cw.beginRow(outY, ctx->config->y + ctx->cache.bandStart);
+    }
+  }
+
+  const int outXBase = ctx->config->x;
+  const int screenW = ctx->screenWidth;
+  for (int x = 0; x < outW; ++x) {
+    const int outX = outXBase + x;
+    const uint8_t q = levels[x];
+    if (inScreenY && static_cast<unsigned>(outX) < static_cast<unsigned>(screenW)) {
+      ctx->specialistPw.writePixel(outX, q);
+    }
+    if (caching) cw.writePixel(outX, q);
+  }
+  return true;
+}
 
 // File I/O callbacks use pFile->fHandle to access the HalFile*,
 // avoiding the need for global file state.
@@ -222,6 +257,15 @@ int pngDrawCallback(PNGDRAW* pDraw) {
   int srcWidth = ctx->srcWidth;
   if (srcY < ctx->cropTop || srcY >= ctx->cropTop + ctx->visibleHeight) return 1;
   const int visibleSrcY = srcY - ctx->cropTop;
+
+  // Specialist pipeline path for opaque PNGs (exact area-average + cored unsharp + Sierra-2-4A)
+  if (ctx->specialist) {
+    const uint32_t transparentColor = ctx->decoder ? ctx->decoder->getTransparentColor() : 0;
+    convertLineToGray(pDraw->pPixels, ctx->grayLineBuffer, srcWidth, pDraw->iPixelType, pDraw->iBpp, pDraw->pPalette,
+                      pDraw->iHasAlpha, transparentColor, nullptr);
+    ctx->specialist->pushSourceRow(ctx->grayLineBuffer + ctx->cropLeft, visibleSrcY);
+    return ctx->specialist->error ? 0 : 1;
+  }
 
   // Map source rows with the exact output-height ratio. During downscaling,
   // multiple source rows can select the same output row; during upscaling, one
@@ -460,9 +504,21 @@ bool PngToFramebufferConverter::decodeToFramebuffer(const std::string& imagePath
     }
   }
 
+  if (!retainAlpha) {
+    auto sp = makeUniqueNoThrow<SpecialistRowPipeline>();
+    if (sp && sp->init(ctx.visibleWidth, ctx.visibleHeight, ctx.dstWidth, ctx.dstHeight, false, config.useDithering,
+                       pngSpecialistEmitRow, &ctx)) {
+      ctx.specialistPw.init(renderer);
+      ctx.specialist = std::move(sp);
+    }
+  }
+
   unsigned long decodeStart = millis();
   ctx.lastYieldMs = decodeStart;
   rc = png->decode(&ctx, 0);
+  if (rc == PNG_SUCCESS && ctx.specialist) {
+    ctx.specialist->finish();
+  }
   unsigned long decodeTime = millis() - decodeStart;
 
   ctx.grayLineBuffer = nullptr;

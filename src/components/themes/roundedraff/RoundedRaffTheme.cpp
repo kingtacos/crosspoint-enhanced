@@ -157,9 +157,15 @@ void RoundedRaffTheme::drawButtonMenu(GfxRenderer& renderer, Rect rect, int butt
   const int textLineHeight = renderer.getLineHeight(kTitleFontId);
   const int menuMaxWidth = std::max(0, rect.width - sidePadding * 2);
 
+  const auto clip = renderer.getClipRect();
+  const int clipTop = clip[1];
+  const int clipBot = clip[1] + clip[3];
+
   for (int i = pageStartIndex; i < buttonCount && i < pageStartIndex + pageItems; ++i) {
-    const std::string label = buttonLabel(i);
     const int rowY = menuTop + (i - pageStartIndex) * rowStep;
+    // Skip rows completely outside the active clip band (e.g. 2-row Home menu move).
+    if (rowY + rowHeight <= clipTop || rowY >= clipBot) continue;
+    const std::string label = buttonLabel(i);
     constexpr int kRowPaddingX = 40;  // 20px L/R
     const int maxLabelWidth = std::max(0, menuMaxWidth - kRowPaddingX);
     const std::string truncatedLabel =

@@ -183,6 +183,16 @@ class FreeInkDisplay {
   // cleanupGrayscaleBuffers() resyncs the baseline from the framebuffer.
   // In dual-buffer mode this is identical to displayBufferAsync().
   void displayBufferAsyncNoShadow(RefreshMode mode = FAST_REFRESH);
+  // Shadow-free async refresh for UI activities: fires the waveform without
+  // blocking, and schedules post-waveform BW+RED baseline sync in
+  // displayFinish(). The caller must keep frameBuffer untouched until
+  // waitRefreshComplete() drains the refresh.
+  void displayBufferAsyncSynced(RefreshMode mode = FAST_REFRESH);
+  // Shadow-free async windowed refresh: pushes the dirty window, starts the
+  // FAST waveform, and returns immediately; displayFinish() syncs BW+RED for
+  // that window once BUSY drops. Falls back to displayWindow() when inverted
+  // or when the driver does not support async.
+  void displayWindowAsync(uint16_t x, uint16_t y, uint16_t w, uint16_t h, bool turnOffScreen = false);
   // True while an async refresh is still running on the panel.
   bool refreshBusy();
   // Block until a pending refresh completes (no-op when none is): the async
@@ -501,6 +511,11 @@ class FreeInkDisplay {
 #ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
   uint8_t* frameBuffer1 = nullptr;
   uint8_t* frameBufferActive = nullptr;
+#endif
+#ifdef ESP_PLATFORM
+  // Serializes syncPendingAsync() between the render task (which drains async
+  // refreshes outside RenderLock) and any main-thread display call (e.g. popup).
+  void* _syncMutex = nullptr;
 #endif
 };
 

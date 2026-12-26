@@ -101,7 +101,7 @@ void EpubReaderChapterSelectionActivity::activateIndex(const int index) {
 }
 
 bool EpubReaderChapterSelectionActivity::handleButtons() {
-  if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+  if (mappedInput.wasPressed(MappedInputManager::Button::Back)) {
     ActivityResult result;
     result.isCancelled = true;
     setResult(std::move(result));
@@ -113,7 +113,7 @@ bool EpubReaderChapterSelectionActivity::handleButtons() {
     return true;
   }
 
-  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+  if (mappedInput.wasPressed(MappedInputManager::Button::Confirm)) {
     activateIndex(nav.selected);
     return true;
   }

@@ -252,6 +252,11 @@ void UiListActivity::drawFooter() {
 }
 
 void UiListActivity::render(RenderLock&&) {
+  const int count = listCount();
+  const int curTab = currentTabId();
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const int headerBottom = metrics.topPadding + metrics.headerHeight;
+
   renderer.clearScreen();
   drawChrome();
   renderUi();
@@ -267,13 +272,14 @@ void UiListActivity::render(RenderLock&&) {
   }
   afterRenderUi();
   drawFooter();
-  const int count = listCount();
-  const int curTab = currentTabId();
+
   const auto& curNav = activeNav();
   const bool sameViewport = count > 0 && count == lastRenderedListCount && curNav.top == lastRenderedTop &&
                             curTab == lastRenderedTab && lastRenderedSelected >= 0;
   const bool rowSelectionOnlyMove = sameViewport && curNav.selected != lastRenderedSelected;
   const bool singleRowInPlace = sameViewport && curNav.selected == lastRenderedSelected && inPlaceRowDirty;
+  const bool viewportScrollOnly = count > 0 && count == lastRenderedListCount && curTab == lastRenderedTab &&
+                                  curNav.top != lastRenderedTop && lastRenderedSelected >= 0;
   inPlaceRowDirty = false;
   if (rowSelectionOnlyMove || singleRowInPlace) {
     if (lastRenderedSelectedY >= 0 && lastRenderedSelectedH > 0 && curNav.selectedRowY >= 0 &&
@@ -284,15 +290,16 @@ void UiListActivity::render(RenderLock&&) {
                    std::max<int>(lastRenderedSelectedY + lastRenderedSelectedH,
                                  curNav.selectedRowY + curNav.selectedRowH) +
                        4);
-      renderer.displayWindow(0, winTop, renderer.getScreenWidth(), std::max(0, winBot - winTop));
+      renderer.displayWindowAsync(0, winTop, renderer.getScreenWidth(), std::max(0, winBot - winTop));
     } else {
-      const auto& metrics = UITheme::getInstance().getMetrics();
-      const int headerBottom = metrics.topPadding + metrics.headerHeight;
-      renderer.displayWindow(0, headerBottom, renderer.getScreenWidth(),
-                             std::max(0, renderer.getScreenHeight() - headerBottom));
+      renderer.displayWindowAsync(0, headerBottom, renderer.getScreenWidth(),
+                                  std::max(0, renderer.getScreenHeight() - headerBottom));
     }
+  } else if (viewportScrollOnly) {
+    renderer.displayWindowAsync(0, headerBottom, renderer.getScreenWidth(),
+                                std::max(0, renderer.getScreenHeight() - headerBottom));
   } else {
-    renderer.displayBuffer();
+    renderer.displayBufferAsyncSynced();
   }
   lastRenderedListCount = count;
   lastRenderedTop = curNav.top;

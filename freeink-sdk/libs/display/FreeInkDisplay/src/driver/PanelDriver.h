@@ -91,6 +91,17 @@ class PanelDriver {
     display(bus, fb, prev, mode, turnOff);
     return false;
   }
+  // Async refresh that also schedules post-waveform BW+RED baseline sync in
+  // displayFinish() (single-buffer UI mode without a grayscale cleanup pass).
+  virtual bool displayStartSynced(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
+    display(bus, fb, prev, mode, turnOff);
+    return false;
+  }
+  virtual bool displayWindowStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, uint16_t x, uint16_t y,
+                                  uint16_t w, uint16_t h, bool turnOff) {
+    displayWindow(bus, fb, prev, x, y, w, h, turnOff);
+    return false;
+  }
   // `fb` is the just-displayed frame, re-supplied fresh by the facade at finish
   // time (not stashed at start): callers may release/realloc the buffer holding
   // it between the two calls, so the driver must not cache the pointer.
